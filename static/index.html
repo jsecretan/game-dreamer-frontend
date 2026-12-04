@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Game Dreamer · Breed ideas, hand off to your agent</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><header><a href="/" class="brand"><span class="mark">✶</span> GAME DREAMER</a><span class="eyebrow">BREED THE IDEA · HAND OFF TO YOUR AGENT</span></header>
+<main>
+<section id="setup" class="setup">
+  <div class="eyebrow pink">START WITH A BRIEF</div>
+  <h1>What kind of game<br>should we dream up?</h1>
+  <p>Pick a genre and a visual style. We'll ground six concepts in real Steam games — 90% familiar fun, 10% one bold twist — generate key art, and give you a ready-to-paste prompt + public image link for ChatGPT, Claude, or any coding agent.</p>
+  <form id="start">
+    <div class="field"><label>Genre</label><div id="genre-pills" class="pills"></div><input id="genre-other" class="other" type="text" placeholder="Or type your own genre…" maxlength="60" hidden></div>
+    <div class="field"><label>Style</label><div id="style-pills" class="pills"></div><input id="style-other" class="other" type="text" placeholder="Or type your own style…" maxlength="60" hidden></div>
+    <button type="submit">Dream up six ideas <span>↗</span></button>
+  </form>
+</section>
+
+<div id="notice" class="notice" role="status" aria-live="polite"></div>
+<div id="error" class="error" role="alert" hidden></div>
+
+<section id="garden" hidden>
+  <div class="round-heading">
+    <div><div class="eyebrow pink" id="round-label"></div><h2 id="round-title">Six possibilities.</h2><p id="brief"></p></div>
+    <div class="round-actions"><button class="quiet" id="reroll">Reroll ↻</button><button class="quiet" id="reset">New Game</button></div>
+  </div>
+  <div id="cards" class="cards"></div>
+</section>
+
+<section id="export-panel" class="export-panel" hidden role="dialog" aria-modal="true" aria-labelledby="export-title">
+  <div class="export-dialog">
+    <button class="quiet close" id="export-close" type="button">✕ Close</button>
+    <div class="eyebrow pink">HAND OFF TO YOUR AGENT</div>
+    <h2 id="export-title"></h2>
+
+    <div id="export-art-row" class="export-art-row" hidden>
+      <img id="export-thumb" class="export-thumb" alt="Key art preview">
+      <div class="export-art-meta">
+        <div class="art-status-line">
+          <span class="eyebrow">KEY ART IMAGE LINK</span>
+          <span id="export-public-badge" class="status-tag"></span>
+        </div>
+        <div class="url-row">
+          <input id="export-image-url" class="url-input" type="text" readonly>
+          <button type="button" class="quiet small-btn" id="copy-image-url">Copy URL</button>
+          <a id="download-image" class="quiet small-btn link-btn" download>Download PNG</a>
+        </div>
+        <p id="export-local-hint" class="local-hint" hidden>Running on a local address — set <code>--public-url https://…</code> (or host behind a tunnel) so cloud agents like ChatGPT/Claude can fetch the image URL directly, or attach the downloaded PNG.</p>
+      </div>
+    </div>
+
+    <div class="target-bar">
+      <span class="eyebrow">PROMPT FORMAT</span>
+      <div class="target-pills">
+        <button type="button" class="pill small-pill selected" data-target="demo">Single-File Browser Demo</button>
+        <button type="button" class="pill small-pill" data-target="agent">Full Coding Agent Project</button>
+      </div>
+    </div>
+
+    <textarea id="export-prompt" class="prompt-box" rows="13" spellcheck="false"></textarea>
+
+    <div class="handoff-actions">
+      <button type="button" id="copy-prompt" class="primary-handoff">Copy Prompt</button>
+      <a id="open-chatgpt" class="handoff-btn chatgpt-btn" target="_blank" rel="noopener">Open in ChatGPT ↗</a>
+      <a id="open-claude" class="handoff-btn claude-btn" target="_blank" rel="noopener">Open in Claude ↗</a>
+    </div>
+    <p id="handoff-status" class="handoff-status" role="status" aria-live="polite"></p>
+  </div>
+</section>
+</main>
+<footer>GAME DREAMER FRONTEND <span>Breed the idea. Build it with your favorite agent.</span></footer>
+<script src="/static/app.js"></script></body></html>

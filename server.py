@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Game Dreamer Frontend: breed "Just Outside the Box" game concepts with FLUX.2-klein key art,
+then export a ready-to-paste prompt + public key-art URL directly to ChatGPT, Claude, or any
+coding agent — with zero server-side build execution."""
+import argparse
+import atexit
+from concurrent.futures import ThreadPoolExecutor
+import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import requests
+import sqlite3
+import subprocess
+import threading
+import time
+import traceback
+from urllib.parse import parse_qs, urlparse
+import uuid
+
+import ideas
+import llm
+from steam_data import load_pool
+
+ROOT = Path(__file__).resolve().parent
+
+
+def uid():
+    return uuid.uuid4().hex[:12]
+
+
+def new_card(slot):
+    return dict(slot=slot, status='pending', title=None, pitch=None, moment=None, mechanics=[],
+                image_prompt=None, source=None, error=None, inspiration=None,
+                image_status='pending', image_url=None, image_path=None, image_error=None)
+
+
+def build_agent_prompt(card, genre, style, public_image_url=None, target='demo'):
+    """Assemble a clean, self-contained game-building prompt for ChatGPT, Claude, or a coding agent."""
+    title = card.get('title') or 'Untitled Game'
+    pitch = card.get('pitch') or ''
+    moment = card.get('moment') or ''
+    mechanics = card.get('mechanics') or []
+    image_prompt = card.get('image_prompt') or ''
+
+    mech_lines = '\n'.join(f'- {m}' for m in mechanics) if mechanics else '- Keep it to one crisp, immediately readable core mechanic.'
+    moment_block = f'\nSignature player moment to nail:\n"{moment}"\n' if moment else ''
+
+    art_lines = []
+    if public_image_url:
+        art_lines.append(f'- Key art reference image (public URL): {public_image_url}')
+    if image_prompt:
+        art_lines.append(f'- Visual direction: {image_prompt}')
+    if public_image_url:
+        art_lines.append('- Match the mood, color palette, and visual style of that key art in your procedural art/UI (it is a mood & style reference, not a literal UI mockup).')
+    art_block = ('\nVisual & Art Reference:\n' + '\n'.join(art_lines) + '\n') if art_lines else ''
+
+    if target == 'agent':
+        scope_block = (
+            'Build Instructions (Coding Agent / Local Project):\n'
+            '- Create a clean, playable browser game project (plain HTML/CSS/JS or minimal setup with zero broken external dependencies) that opens and plays immediately.\n'
+            '- Center the entire experience on the single 10% twist above so a player grasps it within 5 seconds without reading a tutorial.\n'
+            '- Include crisp procedural art matching the visual reference, responsive controls, juicy visual/audio feedback (Web Audio synth is great), escalating tension, a clear score or win/lose state, and instant one-key restart.\n'
+            '- Verify there are no console or syntax errors before finishing.'
+        )
+    else:
+        scope_block = (
+            'Build Instructions (Single-File Playable Browser Demo):\n'
+            '- Build ONE complete, self-contained HTML file (inline <style> and <script>, no external files, no CDN dependencies, no build step) that runs immediately when opened in a browser or preview canvas.\n'
+            '- Focus on ONE screen and the single core twist above so someone understands it in 5 seconds of playing — no bloated menus, lore walls, or multi-level filler.\n'
+            '- Use crisp procedural 2D canvas/SVG/CSS art matching the visual reference, simple 1-2 input controls, clear on-screen objective, juicy feedback, score or win/lose state, and instant restart.'
+        )
+
+    return (
+        f'Build a playable browser game based on this concept:\n\n'
+        f'Title: {title}\n'
+        f'Genre: {genre}\n'
+        f'Visual Style: {style}\n'
+        f'Pitch: {pitch}\n'
+        f'{moment_block}\n'
+        f'Core Mechanics:\n{mech_lines}\n'
+        f'{art_block}\n'
+        f'{scope_block}'
+    )
+
+
+class App:
+    def __init__(self, data, image_host, image_port, public_url=None):
+        self.image_host = image_host
+        self.image_port = image_port
+        self.public_url = (public_url or '').strip().rstrip('/') or None
+        self.data = Path(data)
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.images_dir = ROOT / 'data' / 'images'
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.round_worker = ThreadPoolExecutor(max_workers=1)
+        self.image_dispatch = ThreadPoolExecutor(max_workers=1)
+        self.pool = load_pool()
+        with self.connect() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+            for sid, body in db.execute('SELECT id, body FROM sessions').fetchall():
+                s = json.loads(body)
+                if s['status'] == 'working':
+                    s.update(status='error', error='Server stopped mid-round. Earlier rounds are saved; pick again or reroll.')
+                    db.execute('UPDATE sessions SET body=? WHERE id=?', (json.dumps(s), sid))
+
+    def connect(self):
+        return sqlite3.connect(self.data / 'dreamer.sqlite3')
+
+    def save_session(self, s):
+        s['updated_at'] = time.time()
+        with self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO sessions VALUES (?,?)', (s['id'], json.dumps(s)))
+
+    def get_session(self, sid):
+        with self.connect() as db:
+            row = db.execute('SELECT body FROM sessions WHERE id=?', (sid,)).fetchone()
+        if not row:
+            raise ValueError('Session not found.')
+        return json.loads(row[0])
+
+    # ---- sessions / rounds ----
+
+    def create_session(self, genre, style):
+        genre, style = (genre or '').strip(), (style or '').strip()
+        if not 1 <= len(genre) <= 60 or not 1 <= len(style) <= 60:
+            raise ValueError('Pick a genre and a style (1-60 characters each).')
+        s = dict(id=uid(), genre=genre, style=style, status='working', error=None,
+                 progress='Dreaming up six concepts…', round_number=0,
+                 cards=[new_card(i) for i in range(6)], parent=None, archive=[], selection_history=[],
+                 created_at=time.time())
+        self.save_session(s)
+        self.round_worker.submit(self._run_founding_round, s['id'])
+        return s
+
+    def reroll(self, sid):
+        with self.lock:
+            s = self.get_session(sid)
+            if s['status'] == 'working':
+                raise ValueError('A round is already generating.')
+            s.update(status='working', error=None, progress='Dreaming up a fresh set of six…',
+                      round_number=s['round_number'] + 1, cards=[new_card(i) for i in range(6)], parent=None)
+            self.save_session(s)
+        self.round_worker.submit(self._run_founding_round, sid)
+        return s
+
+    def mutate(self, sid, slot):
+        with self.lock:
+            s = self.get_session(sid)
+            if s['status'] != 'ready':
+                raise ValueError('Wait for the current round to finish before mutating.')
+            card = next((c for c in s['cards'] if c['slot'] == slot and c['status'] == 'text-ready'), None)
+            if not card:
+                raise ValueError('That idea is not ready yet.')
+            parent = dict(title=card['title'], pitch=card['pitch'], moment=card.get('moment'), mechanics=card['mechanics'])
+            s['selection_history'].append(dict(title=parent['title'], pitch=parent['pitch']))
+            s['selection_history'] = s['selection_history'][-12:]
+            s.update(status='working', error=None, progress=f'Mutating "{card["title"]}"…',
+                      round_number=s['round_number'] + 1, cards=[new_card(i) for i in range(6)], parent=parent)
+            self.save_session(s)
+        self.round_worker.submit(self._run_mutation_round, sid, parent)
+        return s
+
+    def _run_founding_round(self, sid):
+        try:
+            with self.lock:
+                s = self.get_session(sid)
+                genre, style, archive, history = s['genre'], s['style'], s['archive'], s['selection_history']
+
+            def on_ready(slot, idea, err):
+                self._card_ready(sid, slot, idea, err, source='seed')
+
+            ideas.founding_round(genre, style, self.pool, archive, history, on_ready)
+            self._finish_round(sid)
+        except Exception as exc:
+            traceback.print_exc()
+            self._round_failed(sid, exc)
+
+    def _run_mutation_round(self, sid, parent):
+        try:
+            with self.lock:
+                s = self.get_session(sid)
+                genre, style, archive, history = s['genre'], s['style'], s['archive'], s['selection_history']
+
+            def on_ready(slot, idea, err):
+                self._card_ready(sid, slot, idea, err, source='mutation')
+
+            ideas.mutation_round(genre, style, parent, self.pool, archive, history, on_ready)
+            self._finish_round(sid)
+        except Exception as exc:
+            traceback.print_exc()
+            self._round_failed(sid, exc)
+
+    def _card_ready(self, sid, slot, idea, err, source):
+        with self.lock:
+            s = self.get_session(sid)
+            card = s['cards'][slot]
+            if err:
+                card.update(status='error', error=err[:400])
+            else:
+                card.update(status='text-ready', source=source, image_status='pending' if self.image_port else 'disabled', **idea)
+                s['archive'].append(dict(title=idea['title'], pitch=idea['pitch']))
+                s['archive'] = s['archive'][-24:]
+            ready = sum(1 for c in s['cards'] if c['status'] != 'pending')
+            s['progress'] = f'{ready} of 6 ideas ready…'
+            self.save_session(s)
+        if not err and self.image_port:
+            self.image_dispatch.submit(self._generate_image, sid, slot, s['round_number'])
+
+    def _finish_round(self, sid):
+        with self.lock:
+            s = self.get_session(sid)
+            ok = sum(1 for c in s['cards'] if c['status'] == 'text-ready')
+            if ok == 0:
+                s.update(status='error', error='All six ideas failed to generate. Try again.')
+            else:
+                s.update(status='ready', progress=f'{ok} of 6 ideas ready.' + ('' if ok == 6 else ' Some slots failed; reroll to retry them.'))
+            self.save_session(s)
+
+    def _round_failed(self, sid, exc):
+        with self.lock:
+            s = self.get_session(sid)
+            s.update(status='error', error=f'Round failed: {exc}')
+            self.save_session(s)
+
+    def _generate_image(self, sid, slot, round_number):
+        with self.lock:
+            s = self.get_session(sid)
+            if s['round_number'] != round_number:
+                return
+            image_prompt = s['cards'][slot].get('image_prompt')
+            style = s['style']
+        if not image_prompt:
+            return
+        prompt = f'{style} style. {image_prompt}'
+        out_path = self.images_dir / sid / f'{round_number}-{slot}.png'
+        try:
+            resp = requests.post(f'http://{self.image_host}:{self.image_port}/generate', timeout=600, json=dict(
+                prompt=prompt, seed=abs(hash((sid, slot, round_number))) % (2**31)))
+            if not resp.ok:
+                raise RuntimeError(resp.json().get('error', f'HTTP {resp.status_code}'))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(resp.content)
+            url = f'/data/images/{sid}/{round_number}-{slot}.png'
+            with self.lock:
+                s = self.get_session(sid)
+                if s['round_number'] == round_number:
+                    s['cards'][slot].update(image_status='ready', image_url=url, image_path=str(out_path))
+                    self.save_session(s)
+        except Exception as exc:
+            with self.lock:
+                s = self.get_session(sid)
+                if s['round_number'] == round_number:
+                    s['cards'][slot].update(image_status='error', image_error=str(exc)[:300])
+                    self.save_session(s)
+
+    def public_session(self, s, base_url=None):
+        s = copy.deepcopy(s)
+        resolved = (self.public_url or base_url or '').rstrip('/')
+        s['public_base_url'] = resolved
+        for c in s['cards']:
+            c.pop('image_path', None)
+            if c.get('image_url') and resolved:
+                c['public_image_url'] = f'{resolved}{c["image_url"]}'
+            else:
+                c['public_image_url'] = c.get('image_url')
+        return s
+
+    def export_prompt(self, sid, slot, target='demo', base_url=None):
+        s = self.public_session(self.get_session(sid), base_url=base_url)
+        card = next((c for c in s['cards'] if c['slot'] == slot and c['status'] == 'text-ready'), None)
+        if not card:
+            raise ValueError('That idea is not ready yet.')
+        pub_img = card.get('public_image_url') if card.get('image_status') == 'ready' else None
+        prompt = build_agent_prompt(card, s['genre'], s['style'], public_image_url=pub_img, target=target)
+        return dict(title=card['title'], target=target, public_image_url=pub_img, prompt=prompt)
+
+
+# ---- HTTP layer ----
+
+def safe_join(root, rel_path):
+    root = root.resolve()
+    target = (root / rel_path.lstrip('/')).resolve()
+    if root not in target.parents and target != root:
+        return None
+    return target
+
+
+def handler(app):
+    class Handler(BaseHTTPRequestHandler):
+        def request_base_url(self):
+            proto = (self.headers.get('X-Forwarded-Proto') or 'http').split(',')[0].strip()
+            host = (self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').split(',')[0].strip()
+            return f'{proto}://{host}' if host else ''
+
+        def send(self, code, body, mime='application/json', *, public_asset=False):
+            data = json.dumps(body).encode() if mime == 'application/json' else body
+            self.send_response(code)
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Length', str(len(data)))
+            if public_asset:
+                self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+                self.send_header('Access-Control-Allow-Origin', '*')
+            else:
+                self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.end_headers()
+            self.wfile.write(data)
+
+        def send_file(self, path, *, public_asset=False):
+            if path is None or not path.is_file():
+                return self.send(404, {'error': 'Not found'})
+            mime = mimetypes.guess_type(str(path))[0] or 'application/octet-stream'
+            self.send(200, path.read_bytes(), mime, public_asset=public_asset)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.send_header('Access-Control-Allow-Methods', 'GET, OPTIONS')
+            self.end_headers()
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            path = url.path
+            base_url = self.request_base_url()
+            try:
+                if path == '/':
+                    self.send_file(ROOT / 'static' / 'index.html')
+                elif path.startswith('/static/'):
+                    self.send_file(safe_join(ROOT / 'static', path[len('/static/'):]))
+                elif path.startswith('/data/images/'):
+                    self.send_file(safe_join(ROOT / 'data' / 'images', path[len('/data/images/'):]), public_asset=True)
+                elif path.startswith('/api/session/'):
+                    sid = path.rsplit('/', 1)[-1]
+                    self.send(200, app.public_session(app.get_session(sid), base_url=base_url))
+                elif path.startswith('/api/prompt/'):
+                    parts = path[len('/api/prompt/'):].strip('/').split('/')
+                    if len(parts) != 2:
+                        raise ValueError('Use /api/prompt/<session_id>/<slot>')
+                    target = parse_qs(url.query).get('target', ['demo'])[0]
+                    self.send(200, app.export_prompt(parts[0], int(parts[1]), target=target, base_url=base_url))
+                else:
+                    self.send(404, {'error': 'Not found'})
+            except (ValueError, IndexError) as exc:
+                self.send(404, {'error': str(exc)})
+
+        def do_POST(self):
+            origin = self.headers.get('Origin')
+            host = (self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').split(',')[0].strip()
+            if origin and host and urlparse(origin).netloc != host:
+                return self.send(403, {'error': 'Cross-origin writes are disabled.'})
+            if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+                return self.send(415, {'error': 'Use application/json.'})
+            base_url = self.request_base_url()
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 16000:
+                    raise ValueError('Invalid request size.')
+                body = json.loads(self.rfile.read(size))
+                if not isinstance(body, dict):
+                    raise ValueError('Expected a JSON object.')
+                if self.path == '/api/session':
+                    result = app.public_session(app.create_session(body.get('genre'), body.get('style')), base_url=base_url)
+                elif self.path == '/api/reroll':
+                    result = app.public_session(app.reroll(body['session_id']), base_url=base_url)
+                elif self.path == '/api/mutate':
+                    result = app.public_session(app.mutate(body['session_id'], int(body['slot'])), base_url=base_url)
+                else:
+                    return self.send(404, {'error': 'Not found'})
+                self.send(200, result)
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                self.send(400, {'error': str(exc)})
+
+        def log_message(self, fmt, *args):
+            pass
+    return Handler
+
+
+def wait_for_image_worker(host, port, timeout=1800):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if requests.get(f'http://{host}:{port}/health', timeout=5).json().get('ready'):
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(2)
+    return False
+
+
+def main():
+    llm.environment()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--host', default='127.0.0.1')
+    p.add_argument('--port', type=int, default=8792)
+    p.add_argument('--public-url', default=os.environ.get('PUBLIC_URL', ''),
+                    help='Public base URL where this server is reachable (e.g. https://dreamer.example.com) '
+                         'so exported prompts contain real public key-art links for ChatGPT/Claude.')
+    p.add_argument('--image-host', default='127.0.0.1',
+                    help='only meaningful with --images remote: host already running image_worker_flux3.py')
+    p.add_argument('--image-port', type=int, default=8791)
+    p.add_argument('--images', choices=['auto', 'remote', 'off'], default='auto',
+                    help='auto: spawn FLUX.2-klein locally (needs a local GPU). '
+                         'remote: use an already-running image worker at --image-host:--image-port. '
+                         'off: skip image generation entirely.')
+    p.add_argument('--image-model', default='black-forest-labs/FLUX.2-klein-4B',
+                    help='--images auto only; pass black-forest-labs/FLUX.2-klein-9B for the larger checkpoint')
+    p.add_argument('--data', default=str(ROOT / 'data' / 'app'))
+    args = p.parse_args()
+
+    image_host, image_port = None, None
+    if args.images == 'auto':
+        venv_python = ROOT / '.venv' / 'bin' / 'python'
+        if not venv_python.exists():
+            p.error('game-dreamer-frontend/.venv is not set up yet (see requirements.txt), or pass --images remote / --images off.')
+        proc = subprocess.Popen([str(venv_python), str(ROOT / 'image_worker.py'), '--port', str(args.image_port),
+                                  '--model', args.image_model])
+        atexit.register(proc.terminate)
+        print(f'Starting FLUX.2-klein image worker (pid {proc.pid}), loading model…', flush=True)
+        image_host, image_port = '127.0.0.1', args.image_port
+        threading.Thread(target=lambda: print('Image worker ready.' if wait_for_image_worker(image_host, image_port)
+                                                else 'Image worker did not become ready in time.', flush=True), daemon=True).start()
+    elif args.images == 'remote':
+        image_host, image_port = args.image_host, args.image_port
+        print(f'Using remote image worker at {image_host}:{image_port} (not spawning anything locally)…', flush=True)
+        threading.Thread(target=lambda: print('Remote image worker ready.' if wait_for_image_worker(image_host, image_port)
+                                                else 'Remote image worker did not become ready in time.', flush=True), daemon=True).start()
+    else:
+        print('Running without image generation (--images off).', flush=True)
+
+    app = App(args.data, image_host, image_port, public_url=args.public_url)
+    pub_note = f' (public URL: {app.public_url})' if app.public_url else ''
+    print(f'Game Dreamer Frontend → http://{args.host}:{args.port}{pub_note}', flush=True)
+    server = ThreadingHTTPServer((args.host, args.port), handler(app))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        app.round_worker.shutdown(wait=False, cancel_futures=True)
+
+
+if __name__ == '__main__':
+    main()
