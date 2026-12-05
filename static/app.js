@@ -262,11 +262,22 @@ function refreshExportModal(forcePromptReset = true) {
     artRow.hidden = false;
     $('export-thumb').src = card.image_url;
     $('export-image-url').value = pubUrl;
-    $('download-image').href = card.image_url;
-    $('download-image').download = `${(card.title || 'key-art').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`;
+    const dl = $('download-image');
+    dl.href = pubUrl;
+    const crossOrigin = !pubUrl.startsWith(window.location.origin);
+    if (crossOrigin) {
+      dl.removeAttribute('download');
+      dl.target = '_blank';
+      dl.rel = 'noopener';
+      dl.textContent = 'Open PNG ↗';
+    } else {
+      dl.removeAttribute('target');
+      dl.download = `${(card.title || 'key-art').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`;
+      dl.textContent = 'Download PNG';
+    }
     const pub = isPublicUrl(pubUrl);
     const badge = $('export-public-badge');
-    badge.textContent = pub ? 'PUBLIC LINK READY' : 'LOCAL ADDRESS';
+    badge.textContent = session.image_cdn && pub ? 'CLOUDFRONT CDN READY' : (pub ? 'PUBLIC LINK READY' : 'LOCAL ADDRESS');
     badge.className = 'status-tag ' + (pub ? 'ready' : 'local');
     $('export-local-hint').hidden = pub;
   } else {

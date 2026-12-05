@@ -22,6 +22,7 @@ import uuid
 
 import ideas
 import llm
+from s3_assets import S3AssetStore
 from steam_data import load_pool
 
 ROOT = Path(__file__).resolve().parent
@@ -87,10 +88,11 @@ def build_agent_prompt(card, genre, style, public_image_url=None, target='demo')
 
 
 class App:
-    def __init__(self, data, image_host, image_port, public_url=None):
+    def __init__(self, data, image_host, image_port, public_url=None, s3_store=None):
         self.image_host = image_host
         self.image_port = image_port
         self.public_url = (public_url or '').strip().rstrip('/') or None
+        self.s3_store = s3_store
         self.data = Path(data)
         self.data.mkdir(parents=True, exist_ok=True)
         self.images_dir = ROOT / 'data' / 'images'
@@ -242,13 +244,19 @@ class App:
                 prompt=prompt, seed=abs(hash((sid, slot, round_number))) % (2**31)))
             if not resp.ok:
                 raise RuntimeError(resp.json().get('error', f'HTTP {resp.status_code}'))
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(resp.content)
-            url = f'/data/images/{sid}/{round_number}-{slot}.png'
+            png_bytes = resp.content
+            if self.s3_store is not None:
+                url = self.s3_store.upload_png(png_bytes, sid, round_number, slot)
+                saved_path = None
+            else:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(png_bytes)
+                url = f'/data/images/{sid}/{round_number}-{slot}.png'
+                saved_path = str(out_path)
             with self.lock:
                 s = self.get_session(sid)
                 if s['round_number'] == round_number:
-                    s['cards'][slot].update(image_status='ready', image_url=url, image_path=str(out_path))
+                    s['cards'][slot].update(image_status='ready', image_url=url, image_path=saved_path)
                     self.save_session(s)
         except Exception as exc:
             with self.lock:
@@ -261,12 +269,16 @@ class App:
         s = copy.deepcopy(s)
         resolved = (self.public_url or base_url or '').rstrip('/')
         s['public_base_url'] = resolved
+        s['image_cdn'] = self.s3_store.cloudfront_url if self.s3_store else None
         for c in s['cards']:
             c.pop('image_path', None)
-            if c.get('image_url') and resolved:
-                c['public_image_url'] = f'{resolved}{c["image_url"]}'
+            img = c.get('image_url')
+            if img and img.startswith(('http://', 'https://')):
+                c['public_image_url'] = img
+            elif img and resolved:
+                c['public_image_url'] = f'{resolved}{img}'
             else:
-                c['public_image_url'] = c.get('image_url')
+                c['public_image_url'] = img
         return s
 
     def export_prompt(self, sid, slot, target='demo', base_url=None):
@@ -329,6 +341,9 @@ def handler(app):
             try:
                 if path == '/':
                     self.send_file(ROOT / 'static' / 'index.html')
+                elif path == '/health':
+                    self.send(200, dict(ok=True, s3=bool(app.s3_store),
+                                        cloudfront_url=app.s3_store.cloudfront_url if app.s3_store else None))
                 elif path.startswith('/static/'):
                     self.send_file(safe_join(ROOT / 'static', path[len('/static/'):]))
                 elif path.startswith('/data/images/'):
@@ -397,8 +412,17 @@ def main():
     p.add_argument('--host', default='127.0.0.1')
     p.add_argument('--port', type=int, default=8792)
     p.add_argument('--public-url', default=os.environ.get('PUBLIC_URL', ''),
-                    help='Public base URL where this server is reachable (e.g. https://dreamer.example.com) '
-                         'so exported prompts contain real public key-art links for ChatGPT/Claude.')
+                    help='Fallback public base URL if hosting images locally without S3/CloudFront.')
+    p.add_argument('--s3-bucket', default=os.environ.get('S3_BUCKET', ''),
+                    help='S3 bucket for generated key art (e.g. game-breeder-assets). Requires --cloudfront-url.')
+    p.add_argument('--s3-prefix', default=os.environ.get('S3_PREFIX', 'game-dreamer/images'),
+                    help='Key prefix inside --s3-bucket (default: game-dreamer/images).')
+    p.add_argument('--s3-region', default=os.environ.get('S3_REGION', ''),
+                    help='Optional AWS region override for S3 uploads.')
+    p.add_argument('--aws-profile', default=os.environ.get('AWS_PROFILE', ''),
+                    help='Optional AWS CLI / boto3 profile name.')
+    p.add_argument('--cloudfront-url', default=os.environ.get('CLOUDFRONT_URL', ''),
+                    help='CloudFront base URL backing --s3-bucket (e.g. https://assets.yourdomain.com).')
     p.add_argument('--image-host', default='127.0.0.1',
                     help='only meaningful with --images remote: host already running image_worker_flux3.py')
     p.add_argument('--image-port', type=int, default=8791)
@@ -431,7 +455,18 @@ def main():
     else:
         print('Running without image generation (--images off).', flush=True)
 
-    app = App(args.data, image_host, image_port, public_url=args.public_url)
+    s3_store = None
+    if args.s3_bucket:
+        s3_store = S3AssetStore(
+            bucket=args.s3_bucket,
+            cloudfront_url=args.cloudfront_url,
+            prefix=args.s3_prefix,
+            region=args.s3_region or None,
+            profile=args.aws_profile or None,
+        )
+        print(f'Image storage: S3 s3://{s3_store.bucket}/{s3_store.prefix}/ via {s3_store.backend} → {s3_store.cloudfront_url}', flush=True)
+
+    app = App(args.data, image_host, image_port, public_url=args.public_url, s3_store=s3_store)
     pub_note = f' (public URL: {app.public_url})' if app.public_url else ''
     print(f'Game Dreamer Frontend → http://{args.host}:{args.port}{pub_note}', flush=True)
     server = ThreadingHTTPServer((args.host, args.port), handler(app))
