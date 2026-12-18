@@ -19,14 +19,14 @@ units (in `deploy/systemd/`, installed to `~/.config/systemd/user/`, with `login
 
 | Unit | Port | What |
 |---|---|---|
-| `gd-llm` | 8796 | Inkling 2 Mini UD-Q4_K_XL in Unsloth's llama.cpp build: `--n-cpu-moe 99` keeps all experts in RAM, `--parallel 6` serves a whole round at once, `-ub 1024` sends prompt prefill to the GPU |
+| `gd-llm` | 8796 | MiniCPM5-15B-A2.5B Q4_K_M in Unsloth's llama.cpp build, on the GPU except 6 layers' experts (`--n-cpu-moe 6`), `--parallel 6` serves a whole round at once, thinking off, JSON-schema-constrained answers. `gd-llm-inkling.service` is the slower, low-VRAM alternative (Inkling 2 Mini, experts in RAM) |
 | `gd-embed` | 8797 | Qwen3-Embedding-0.6B (Q8_0) on CPU, `--pooling last`, for the Steam novelty index |
 | `gd-image` | 8791 | `image_worker_flux3.py`: FLUX.3 klein, torchao FP8 transformer on GPU, Qwen3-VL text encoder on CPU; starts after `gd-llm` |
 | `gd-frontend` | 8792 | `server.py --images remote`; the tunnel points at `http://localhost:8792` |
 
-VRAM: ~10.7 GB idle with everything loaded; 15.3 GB peak with six prompts prefilling during a 1024² render
-(the app renders 512²). A founding round takes ~4-5 min (ideas stream in as they are judged); decode is
-~5-6 tok/s per slot (~35 tok/s total) because the experts run from system RAM.
+VRAM: ~14.3 GB idle with everything loaded; ~15 GB peak with six ideas generating during a 512² render
+(images are fixed at 512², which adds only ~0.3 GB). A founding round shows all six ideas after ~15 s;
+the six images follow at ~6 s each. (With Inkling, ideas took ~4-5 min: its experts run from system RAM.)
 
 `.env` (chmod 600, gitignored):
 ```env
@@ -37,10 +37,9 @@ S3_REGION=us-east-1
 S3_BUCKET=game-breeder-assets
 CLOUDFRONT_URL=https://d2ctct16sxzbnd.cloudfront.net
 PUBLIC_URL=https://gamedreamer.interminuslabs.com
-# caps on Inkling's reasoning tokens per request (it ignores enable_thinking, and reasoning_effort
-# barely changes its length)
-LOCAL_THINKING_BUDGET=300
-LOCAL_JUDGE_THINKING_BUDGET=150
+# MiniCPM5 needs nothing more (thinking off + schema-constrained JSON are the code defaults).
+# For Inkling: LOCAL_THINKING=budget, LOCAL_TEMPERATURE=1.0, LOCAL_TOP_P=1.0, LOCAL_TOP_K=0,
+# LOCAL_PRESENCE_PENALTY=0, and optionally LOCAL_THINKING_BUDGET / LOCAL_JUDGE_THINKING_BUDGET.
 ```
 Optional: `IDEA_LLM=openai` (+ `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`) or `EMBED_BACKEND=openai` switch back to
 the hosted models; `LOCAL_LLM_URL` / `EMBED_URL` move the local endpoints.
@@ -68,7 +67,7 @@ ideas.py               "Just Outside the Box" 90/10 founding & Uzzi mutation pro
 novelty.py             Steam-embedding shell + peaked novelty/fun/feasibility gate
 embeddings.py          Local Qwen3-Embedding (or OpenAI) cache over Steam dataset
 steam_data.py          Steam dataset cache loader
-llm.py                 Local llama-server (Inkling) + optional OpenAI/DeepSeek chat helpers (.env loader)
+llm.py                 Local llama-server (MiniCPM5 / Inkling) + optional OpenAI/DeepSeek chat helpers (.env loader)
 image_worker.py        Optional local FLUX.2-klein worker
 image_worker_flux3.py  FLUX.3 klein worker (FP8, text encoder on CPU)
 deploy/systemd/        User units for the one-box deployment

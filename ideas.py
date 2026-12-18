@@ -80,6 +80,22 @@ SSOT = ('First generate a complex random string between <random_string> and </ra
         'Then respond with <answer> and a single JSON object with exactly these keys: title, pitch, '
         'moment, mechanics (array of 3-5 short phrases), image_prompt. End with </answer>.')
 
+_IDEA_PROPS = {
+    'title': {'type': 'string'}, 'pitch': {'type': 'string'}, 'moment': {'type': 'string'},
+    'mechanics': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 3, 'maxItems': 5},
+    'image_prompt': {'type': 'string'},
+}
+
+
+def _idea_schema(messages):
+    """JSON schema for a schema-constrained local model. Prompts that use the SSOT random-string
+    trick get a leading random_string field, since a constrained answer can't hold the tags."""
+    props = dict(_IDEA_PROPS)
+    if SSOT in messages[0]['content']:
+        props = {'random_string': {'type': 'string', 'maxLength': 80}, **props}
+    return {'type': 'object', 'properties': props, 'required': list(props)}
+
+
 BRIEF = ('Design a tiny, self-contained browser game: {genre} in genre, {style} in visual style.\n'
          'Follow the "Just Outside the Box" (90% familiar + 10% bold twist) principle:\n'
          '- 90% FAMILIAR CORE: Build on a classic, immediately legible arcade/puzzle/strategy loop '
@@ -252,7 +268,7 @@ def _refine(build_messages, pool):
     parse_error = None
     for _ in range(MAX_ATTEMPTS):
         messages = build_messages(rejection)
-        text = chat_text(messages, max_tokens=2500)
+        text = chat_text(messages, max_tokens=2500, schema=_idea_schema(messages))
         try:
             idea = _normalize_idea(_parse_answer(text))
         except ValueError as exc:

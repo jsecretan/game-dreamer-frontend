@@ -1,10 +1,12 @@
 [Unit]
-Description=Game Dreamer idea LLM (Inkling 2 Mini, llama-server :8796, experts in RAM)
+Description=Game Dreamer idea LLM (MiniCPM5-15B-A2.5B Q4_K_M, llama-server :8796, on GPU)
+# All but 6 layers' experts on the GPU: with the FLUX worker loaded, 6 parallel requests plus a
+# 512px render peak around 15 GB of 16. (--n-cpu-moe 4 peaked at 15.7 GB; 0 runs out of memory.)
 
 [Service]
 WorkingDirectory=/home/jimmy/llm/unsloth-llamacpp
 Environment=LD_LIBRARY_PATH=/home/jimmy/llm/unsloth-llamacpp:/home/jimmy/llm/cudalibs/nvidia/cu13/lib
-ExecStart=/home/jimmy/llm/unsloth-llamacpp/llama-server -m /home/jimmy/llm/models/Inkling-2-Mini-UD-Q4_K_XL.gguf --host 127.0.0.1 --port 8796 --jinja --ctx-size 36000 --parallel 6 --cache-type-k q8_0 --cache-type-v q8_0 --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0 -b 2048 -ub 1024 --n-cpu-moe 99
+ExecStart=/home/jimmy/llm/unsloth-llamacpp/llama-server -m /home/jimmy/llm/models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf --host 127.0.0.1 --port 8796 --jinja -ngl 99 --n-cpu-moe 6 --ctx-size 24000 --parallel 6 --cache-type-k q8_0 --cache-type-v q8_0 -b 2048 -ub 512
 ExecStartPost=/bin/sh -c "until curl -sf http://127.0.0.1:8796/health >/dev/null; do sleep 2; done"
 TimeoutStartSec=900
 Restart=on-failure

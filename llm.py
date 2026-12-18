@@ -66,26 +66,38 @@ def chat_text_openai(messages, model='gpt-6-luna', max_tokens=6000, reasoning_ef
     return result['choices'][0]['message']['content']
 
 
-# ---- local llama-server (Inkling 2 Mini) ----
+# ---- local llama-server (MiniCPM5 by default; Inkling 2 Mini still supported) ----
+#
+# LOCAL_THINKING picks how the local model is driven:
+#   off    (default, MiniCPM5-15B-A2.5B): thinking disabled through the chat template, and answers
+#          constrained to a JSON schema by llama.cpp's grammar, so they always parse.
+#   budget (Inkling 2 Mini): Inkling always reasons (its template ignores enable_thinking and
+#          reasoning_effort barely changes the length), so the reasoning is capped per request
+#          with thinking_budget_tokens; no grammar, since it would also constrain the reasoning.
+# Sampling comes from LOCAL_TEMPERATURE / LOCAL_TOP_P / LOCAL_TOP_K / LOCAL_PRESENCE_PENALTY;
+# the defaults are MiniCPM5's recommended non-thinking creative-writing settings.
 
 def local_url():
     environment()
     return os.environ.get('LOCAL_LLM_URL', 'http://127.0.0.1:8796/v1').rstrip('/')
 
 
-def chat_text_local(messages, max_tokens=6000, thinking_budget=None):
-    """Plain-text completion from the local llama-server. Inkling always reasons before answering
-    (its chat template ignores enable_thinking, and reasoning_effort barely changes the length:
-    500-800 tokens at both 0 and 0.3), so the reasoning is capped per request with llama.cpp's
-    thinking_budget_tokens instead (default LOCAL_THINKING_BUDGET). At ~5 tok/s per slot with six
-    slots busy, that cap is most of a round's speed. max_tokens covers reasoning + answer. The
-    reasoning arrives separately in reasoning_content and is dropped."""
+def chat_text_local(messages, max_tokens=6000, thinking_budget=None, schema=None):
+    """Completion from the local llama-server; returns the answer text (any reasoning arrives
+    separately in reasoning_content and is dropped). max_tokens covers reasoning + answer."""
     environment()
-    budget = int(thinking_budget if thinking_budget is not None
-                 else os.environ.get('LOCAL_THINKING_BUDGET', '300'))
+    env = os.environ.get
     body = dict(messages=messages, max_tokens=max_tokens,
-                temperature=1.0, top_p=1.0, top_k=0, min_p=0.0,
-                thinking_budget_tokens=budget)
+                temperature=float(env('LOCAL_TEMPERATURE', '0.7')), top_p=float(env('LOCAL_TOP_P', '0.8')),
+                top_k=int(env('LOCAL_TOP_K', '20')), min_p=0.0,
+                presence_penalty=float(env('LOCAL_PRESENCE_PENALTY', '0.5')))
+    if env('LOCAL_THINKING', 'off') == 'budget':
+        body['thinking_budget_tokens'] = int(thinking_budget if thinking_budget is not None
+                                             else env('LOCAL_THINKING_BUDGET', '300'))
+    else:
+        body['chat_template_kwargs'] = dict(enable_thinking=False)
+        if schema:
+            body['response_format'] = dict(type='json_schema', json_schema=dict(name='answer', schema=schema))
     result = request(local_url() + '/chat/completions', body=body, timeout=900)
     choice = result['choices'][0]
     content = (choice['message'].get('content') or '').strip()
@@ -111,19 +123,20 @@ def extract_json(text):
     return found
 
 
-def generate_text(messages, max_tokens=6000):
+def generate_text(messages, max_tokens=6000, schema=None):
+    """Idea text. `schema` (a JSON schema) is enforced only where the backend can (local, thinking off)."""
     environment()
     if os.environ.get('IDEA_LLM', 'local') == 'openai':
         return chat_text_openai(messages, max_tokens=max_tokens)
-    return chat_text_local(messages, max_tokens=max_tokens)
+    return chat_text_local(messages, max_tokens=max_tokens, schema=schema)
 
 
-def generate_json(messages, max_tokens=1200):
-    """JSON-object completion. Local: no grammar-constrained decoding (it would also constrain the
-    reasoning), just a 'reply with JSON' instruction already in the prompt plus robust extraction,
-    with a smaller thinking budget since judging is a quick call."""
+def generate_json(messages, max_tokens=1200, schema=None):
+    """JSON-object completion (the prompt itself asks for JSON). Local with thinking off: schema-
+    constrained. Local with a thinking budget: a smaller budget, since judging is a quick call."""
     environment()
     if os.environ.get('IDEA_LLM', 'local') == 'openai':
         return chat(messages, max_tokens=max_tokens)
     budget = int(os.environ.get('LOCAL_JUDGE_THINKING_BUDGET', '150'))
-    return extract_json(chat_text_local(messages, max_tokens=max_tokens + budget + 200, thinking_budget=budget))
+    return extract_json(chat_text_local(messages, max_tokens=max_tokens + budget + 200,
+                                        thinking_budget=budget, schema=schema))

@@ -47,6 +47,13 @@ SCORE_SYSTEM = (
 )
 
 
+JUDGE_SCHEMA = {'type': 'object', 'properties': {
+    'novelty_score': {'type': 'integer', 'minimum': 1, 'maximum': 10},
+    'fun_score': {'type': 'integer', 'minimum': 1, 'maximum': 10},
+    'feasible': {'type': 'boolean'}, 'reason': {'type': 'string'}},
+    'required': ['novelty_score', 'fun_score', 'feasible', 'reason']}
+
+
 def _idea_text(idea):
     parts = [f"{idea['title']}: {idea['pitch']}"]
     if idea.get('moment'):
@@ -102,7 +109,7 @@ def score(idea, pool, k=5):
             f'{shell_hint}\n'
             f'Five nearest real Steam games by semantic similarity:\n{neighbor_text}')),
     ]
-    result = chat(messages, max_tokens=360)
+    result = chat(messages, max_tokens=360, schema=JUDGE_SCHEMA)
     raw_nov = result.get('novelty_score')
     raw_fun = result.get('fun_score')
     nov = int(raw_nov) if isinstance(raw_nov, (int, float)) else 0
