@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 WEBP_QUALITY = 85
+IMAGE_SIZE = 512  # key art is 512x512 (~6 s per image; 1024 takes ~20 s and more VRAM)
 
 
 def to_webp(png_bytes):
@@ -254,7 +255,8 @@ class App:
         out_path = self.images_dir / sid / f'{round_number}-{slot}.webp'
         try:
             resp = requests.post(f'http://{self.image_host}:{self.image_port}/generate', timeout=600, json=dict(
-                prompt=prompt, seed=abs(hash((sid, slot, round_number))) % (2**31)))
+                prompt=prompt, seed=abs(hash((sid, slot, round_number))) % (2**31),
+                width=IMAGE_SIZE, height=IMAGE_SIZE))
             if not resp.ok:
                 raise RuntimeError(resp.json().get('error', f'HTTP {resp.status_code}'))
             webp_bytes = to_webp(resp.content)
