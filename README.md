@@ -26,7 +26,7 @@ units (in `deploy/systemd/`, installed to `~/.config/systemd/user/`, with `login
 
 VRAM: ~14.3 GB idle with everything loaded; ~15 GB peak with six ideas generating during a 512² render
 (images are fixed at 512², which adds only ~0.3 GB). A founding round shows all six ideas after ~15 s;
-the six images follow at ~6 s each. (With Inkling, ideas took ~4-5 min: its experts run from system RAM.)
+the six images follow in ~23 s (the worker encodes the next prompt on the CPU while the GPU renders the current one). (With Inkling, ideas took ~4-5 min: its experts run from system RAM.)
 
 `.env` (chmod 600, gitignored):
 ```env

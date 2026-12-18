@@ -113,7 +113,8 @@ class App:
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.round_worker = ThreadPoolExecutor(max_workers=1)
-        self.image_dispatch = ThreadPoolExecutor(max_workers=1)
+        # two in flight: the worker encodes the next prompt on the CPU while the current image is on the GPU
+        self.image_dispatch = ThreadPoolExecutor(max_workers=2)
         self.pool = load_pool()
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, body TEXT NOT NULL)')

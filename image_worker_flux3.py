@@ -54,6 +54,7 @@ DEVICE = 'cuda:0'
 
 ready = threading.Event()
 gpu_lock = threading.Lock()
+te_lock = threading.Lock()  # one CPU text-encoder pass at a time
 pipe = None
 text_encoder = None  # set when the text encoder runs on the CPU
 processor = None
@@ -107,16 +108,23 @@ def load_model():
 
 
 def generate(prompt, seed, steps, width, height):
+    # Two stages on different hardware, each behind its own lock: the CPU text encoder (~2.3 s)
+    # and the GPU denoise + VAE decode (~4 s at 512px). With two requests in flight, the next
+    # prompt is encoded while the current image is on the GPU, so back-to-back images cost ~4 s
+    # each instead of ~6.4 s, with no extra VRAM and no two images sharing the GPU.
+    if TE_DEVICE == 'cpu':
+        with te_lock, torch.no_grad():
+            embeds = Flux3TextEncoderStep._get_qwen3_vl_prompt_embeds(text_encoder, processor, prompt, device='cpu')
+        text = dict(prompt_embeds=embeds)
+    else:
+        text = dict(prompt=prompt)
     with gpu_lock:
+        if 'prompt_embeds' in text:
+            text['prompt_embeds'] = text['prompt_embeds'].to(DEVICE, torch.bfloat16)
         generator = torch.Generator(device=DEVICE).manual_seed(seed)
-        if TE_DEVICE == 'cpu':
-            with torch.no_grad():
-                embeds = Flux3TextEncoderStep._get_qwen3_vl_prompt_embeds(text_encoder, processor, prompt, device='cpu')
-            text = dict(prompt_embeds=embeds.to(DEVICE, torch.bfloat16))
-        else:
-            text = dict(prompt=prompt)
         image = pipe(height=height, width=width, num_inference_steps=steps,
                       generator=generator, output='images', **text)[0]
+        del text
         torch.cuda.empty_cache()
     buf = BytesIO()
     image.save(buf, format='PNG')
