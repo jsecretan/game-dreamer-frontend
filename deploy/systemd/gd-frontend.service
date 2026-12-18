@@ -1,0 +1,14 @@
+[Unit]
+Description=Game Dreamer frontend (:8792, behind Cloudflare Tunnel)
+After=gd-llm.service gd-embed.service gd-image.service
+Wants=gd-llm.service gd-embed.service gd-image.service
+
+[Service]
+WorkingDirectory=/home/jimmy/code/game-dreamer-frontend
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/jimmy/code/game-dreamer-frontend/.venv/bin/python /home/jimmy/code/game-dreamer-frontend/server.py --images remote --host 127.0.0.1 --port 8792
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

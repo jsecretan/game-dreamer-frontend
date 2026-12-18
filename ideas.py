@@ -31,7 +31,7 @@ import random
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from llm import chat_text_openai as chat_text
+from llm import generate_text as chat_text
 import embeddings
 import novelty
 
@@ -249,10 +249,16 @@ def _refine(build_messages, pool):
     attempt seen so a slot never blocks the round."""
     attempts = []
     rejection = None
+    parse_error = None
     for _ in range(MAX_ATTEMPTS):
         messages = build_messages(rejection)
         text = chat_text(messages, max_tokens=2500)
-        idea = _normalize_idea(_parse_answer(text))
+        try:
+            idea = _normalize_idea(_parse_answer(text))
+        except ValueError as exc:
+            # A malformed answer (more likely from a small local model) costs one attempt, not the slot.
+            parse_error = exc
+            continue
         judged = _score_safe(idea, pool)
         idea['novelty_score'] = judged['novelty_score']
         idea['fun_score'] = judged.get('fun_score')
@@ -264,6 +270,8 @@ def _refine(build_messages, pool):
             title=idea['title'], pitch=idea['pitch'],
             reason=judged['reason'], shell_band=judged.get('shell_band', ''),
         )
+    if not attempts:
+        raise parse_error
     return max(attempts, key=lambda pair: novelty.maya_rank(pair[1]))
 
 

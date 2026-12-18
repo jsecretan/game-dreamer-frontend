@@ -269,11 +269,11 @@ function refreshExportModal(forcePromptReset = true) {
       dl.removeAttribute('download');
       dl.target = '_blank';
       dl.rel = 'noopener';
-      dl.textContent = 'Open PNG ↗';
+      dl.textContent = 'Open image ↗';
     } else {
       dl.removeAttribute('target');
-      dl.download = `${(card.title || 'key-art').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`;
-      dl.textContent = 'Download PNG';
+      dl.download = `${(card.title || 'key-art').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.webp`;
+      dl.textContent = 'Download image';
     }
     const pub = isPublicUrl(pubUrl);
     const badge = $('export-public-badge');

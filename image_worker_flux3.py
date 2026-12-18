@@ -9,6 +9,14 @@ DiffusionPipeline subclass, so components are loaded and quantized individually,
 together with update_components() - see black-forest-labs/flux-3-image-klein's demo Space
 (app.py) for the reference loading code this follows.
 
+Memory (RTX 5060 Ti 16GB, 1024x1024, 16 steps; measured 2026-12-18, bench/bench_flux.py):
+  text encoder on GPU (FP8): 10.1 GiB resident, 13.8 GiB peak, 17.4 s/image
+  text encoder on CPU (bf16, default): 5.5 GiB resident, 9.3 GiB peak, 19.5 s/image (2.3 s of it encoding)
+Running the text encoder on the CPU leaves room on the card for the idea LLM. BFL's pre-quantized fp8r
+and nvfp4 transformers (diffusers BFLQuantizationConfig) gave the same images but were no smaller
+here, and nvfp4 was slower (25 s) without flashinfer's FP4 kernels. Pass --te-device cuda for the old
+all-on-GPU layout.
+
 One GPU has to hold everything (text encoder + transformer + VAE), unlike flux2-klein-hosted's
 two-GPU split, so both the ~8.9GB Qwen3-VL text encoder and the ~11GB distilled transformer are
 FP8-quantized on load. The transformer uses *dynamic* FP8 (weight+activation, real FP8 matmul on
@@ -30,9 +38,13 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 
+import os
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')  # give freed memory back between images
+
 import torch
 from diffusers import AutoencoderKLFlux2, Flux3Transformer2DModel, TorchAoConfig
 from diffusers.modular_pipelines import Flux3DistilledAutoBlocks
+from diffusers.modular_pipelines.flux3.encoders import Flux3TextEncoderStep
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 from transformers import TorchAoConfig as TFTorchAoConfig
 from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, Float8WeightOnlyConfig
@@ -43,9 +55,13 @@ DEVICE = 'cuda:0'
 ready = threading.Event()
 gpu_lock = threading.Lock()
 pipe = None
+text_encoder = None  # set when the text encoder runs on the CPU
+processor = None
+TE_DEVICE = 'cpu'
 
 
 def build_pipeline():
+    global text_encoder, processor
     # Dynamic (weight+activation) FP8 for the transformer: this GPU is Blackwell (RTX 5060 Ti,
     # sm120) with native FP8 tensor cores, and dynamic quant runs the matmul itself in FP8 via
     # torch._scaled_mm instead of upcasting weights back to bf16 first - a real compute win, not
@@ -57,8 +73,12 @@ def build_pipeline():
     text_quant = TFTorchAoConfig(Float8WeightOnlyConfig())
     transformer = Flux3Transformer2DModel.from_pretrained(
         MODEL_ID, subfolder='transformer', torch_dtype=torch.bfloat16, quantization_config=quant)
-    text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
-        MODEL_ID, subfolder='text_encoder', dtype=torch.bfloat16, quantization_config=text_quant)
+    if TE_DEVICE == 'cpu':
+        text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+            MODEL_ID, subfolder='text_encoder', dtype=torch.bfloat16).eval()
+    else:
+        text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+            MODEL_ID, subfolder='text_encoder', dtype=torch.bfloat16, quantization_config=text_quant)
     processor = AutoProcessor.from_pretrained(MODEL_ID, subfolder='text_encoder')
     vae = AutoencoderKLFlux2.from_pretrained(MODEL_ID, subfolder='vae', torch_dtype=torch.float32)
 
@@ -67,15 +87,20 @@ def build_pipeline():
     # it at call time, only by removing it from the block tree before building the pipeline.
     blocks = Flux3DistilledAutoBlocks()
     blocks.sub_blocks.pop('prompt_upsampler', None)
-    p = blocks.init_pipeline()
-    p.update_components(text_encoder=text_encoder, tokenizer=processor, vae=vae, transformer=transformer)
+    if TE_DEVICE == 'cpu':
+        blocks.sub_blocks.pop('text_encoder')  # generate() encodes on the CPU and passes prompt_embeds
+        p = blocks.init_pipeline()
+        p.update_components(tokenizer=processor, vae=vae, transformer=transformer)
+    else:
+        p = blocks.init_pipeline()
+        p.update_components(text_encoder=text_encoder, tokenizer=processor, vae=vae, transformer=transformer)
     p.to(DEVICE)
     return p
 
 
 def load_model():
     global pipe
-    print(f'Loading {MODEL_ID} (distilled, FP8) on {DEVICE}...', flush=True)
+    print(f'Loading {MODEL_ID} (distilled, FP8) on {DEVICE}, text encoder on {TE_DEVICE}...', flush=True)
     pipe = build_pipeline()
     ready.set()
     print('Model loaded, ready to generate.', flush=True)
@@ -84,8 +109,15 @@ def load_model():
 def generate(prompt, seed, steps, width, height):
     with gpu_lock:
         generator = torch.Generator(device=DEVICE).manual_seed(seed)
-        image = pipe(prompt=prompt, height=height, width=width, num_inference_steps=steps,
-                      generator=generator, output='images')[0]
+        if TE_DEVICE == 'cpu':
+            with torch.no_grad():
+                embeds = Flux3TextEncoderStep._get_qwen3_vl_prompt_embeds(text_encoder, processor, prompt, device='cpu')
+            text = dict(prompt_embeds=embeds.to(DEVICE, torch.bfloat16))
+        else:
+            text = dict(prompt=prompt)
+        image = pipe(height=height, width=width, num_inference_steps=steps,
+                      generator=generator, output='images', **text)[0]
+        torch.cuda.empty_cache()
     buf = BytesIO()
     image.save(buf, format='PNG')
     return buf.getvalue()
@@ -133,7 +165,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8791)
+    parser.add_argument('--te-device', choices=['cpu', 'cuda'], default='cpu',
+                        help='where the Qwen3-VL text encoder runs (cpu frees ~4.5 GiB of GPU memory)')
     args = parser.parse_args()
+    global TE_DEVICE
+    TE_DEVICE = args.te_device
     threading.Thread(target=load_model, daemon=True).start()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f'FLUX.3 image worker listening on {args.host}:{args.port}', flush=True)

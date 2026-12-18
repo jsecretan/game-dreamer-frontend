@@ -46,35 +46,35 @@ class S3AssetStore:
                 raise RuntimeError('Neither boto3 nor the `aws` CLI is available for S3 uploads.')
             self.backend = 'aws-cli'
 
-    def object_key(self, session_id, round_number, slot):
-        rel = f'{session_id}/{round_number}-{slot}.png'
+    def object_key(self, session_id, round_number, slot, ext='webp'):
+        rel = f'{session_id}/{round_number}-{slot}.{ext}'
         return f'{self.prefix}/{rel}' if self.prefix else rel
 
     def public_url_for(self, key):
         return f'{self.cloudfront_url}/{key.lstrip("/")}'
 
-    def upload_png(self, png_bytes, session_id, round_number, slot):
-        """Upload PNG bytes to S3 and return the public CloudFront HTTPS URL."""
-        key = self.object_key(session_id, round_number, slot)
+    def upload_image(self, data, session_id, round_number, slot, ext='webp', content_type='image/webp'):
+        """Upload image bytes to S3 and return the public CloudFront HTTPS URL."""
+        key = self.object_key(session_id, round_number, slot, ext)
         cache_control = 'public, max-age=31536000, immutable'
 
         if self._client is not None:
             self._client.put_object(
                 Bucket=self.bucket,
                 Key=key,
-                Body=png_bytes,
-                ContentType='image/png',
+                Body=data,
+                ContentType=content_type,
                 CacheControl=cache_control,
             )
             return self.public_url_for(key)
 
-        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
-            tmp.write(png_bytes)
+        with tempfile.NamedTemporaryFile(suffix='.' + ext, delete=False) as tmp:
+            tmp.write(data)
             tmp_path = Path(tmp.name)
         try:
             cmd = [
                 self._aws_bin, 's3', 'cp', str(tmp_path), f's3://{self.bucket}/{key}',
-                '--content-type', 'image/png',
+                '--content-type', content_type,
                 '--cache-control', cache_control,
                 '--only-show-errors',
             ]

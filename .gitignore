@@ -5,3 +5,4 @@ __pycache__/
 *.log
 # generated: art, database and Steam cache
 data/
+.venv

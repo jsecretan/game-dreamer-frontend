@@ -1,0 +1,12 @@
+[Unit]
+Description=Game Dreamer embeddings (Qwen3-Embedding-0.6B on CPU, llama-server :8797)
+
+[Service]
+WorkingDirectory=/home/jimmy/llm/unsloth-llamacpp
+Environment=LD_LIBRARY_PATH=/home/jimmy/llm/unsloth-llamacpp:/home/jimmy/llm/cudalibs/nvidia/cu13/lib
+ExecStart=/home/jimmy/llm/unsloth-llamacpp/llama-server -m /home/jimmy/llm/models/Qwen3-Embedding-0.6B-Q8_0.gguf --host 127.0.0.1 --port 8797 --embedding --pooling last -ngl 0 --threads 6 -c 8192 -b 2048 -ub 2048 --parallel 2
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -8,14 +8,19 @@ core loop + ~10% one bold, unmistakable twist that separates it from its 5 neare
 """
 import math
 
-from llm import chat
+from llm import generate_json as chat
 import embeddings
 
-# Empirically, against text-embedding-3-small over the ~5k Steam catalog, direct reskins cluster
-# around cosine >= 0.72, recognizable-but-fresh concepts sit in ~0.38..0.72, and disconnected
-# abstract/alien pitches fall below ~0.38.
-SIM_INSIDE_BOX = 0.72
-SIM_OUTER_SPACE = 0.36
+# Top-1 cosine similarity to the ~5k Steam catalog, per embedding model.
+# text-embedding-3-small: direct reskins cluster >= 0.72, recognizable-but-fresh concepts sit in
+# ~0.38..0.72, disconnected abstract/alien pitches fall below.
+# qwen3-embedding-0.6b (recalibrated Dec 2026 against 78 past ideas re-embedded with both models,
+# the corpus's own nearest-neighbor distribution, and hand-written reskins): reskins of Tetris /
+# Overcooked / Vampire Survivors score 0.75-0.84, one-twist concepts 0.55-0.65, and past ideas
+# span 0.49-0.81 (median 0.61). Qwen is weaker at the abstract end (an entropy-vector mood piece
+# still scored 0.59), so the outer band only catches the far tail; the judge's fun score does the rest.
+_BANDS = {'text-embedding-3-small': (0.72, 0.36), 'qwen3-embedding-0.6b': (0.75, 0.50)}
+SIM_INSIDE_BOX, SIM_OUTER_SPACE = _BANDS[embeddings.EMBED_MODEL]
 
 SCORE_SYSTEM = (
     'You evaluate a small browser-game concept for a Picbreeder-style idea generator using the '

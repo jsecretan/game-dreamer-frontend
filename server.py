@@ -20,12 +20,25 @@ import traceback
 from urllib.parse import parse_qs, urlparse
 import uuid
 
+from io import BytesIO
+
 import ideas
 import llm
 from s3_assets import S3AssetStore
 from steam_data import load_pool
 
 ROOT = Path(__file__).resolve().parent
+
+
+WEBP_QUALITY = 85
+
+
+def to_webp(png_bytes):
+    """PNG from the image worker -> lossy WebP (about a tenth of the size at no visible cost)."""
+    from PIL import Image
+    out = BytesIO()
+    Image.open(BytesIO(png_bytes)).convert('RGB').save(out, 'WEBP', quality=WEBP_QUALITY, method=6)
+    return out.getvalue()
 
 
 def uid():
@@ -238,20 +251,20 @@ class App:
         if not image_prompt:
             return
         prompt = f'{style} style. {image_prompt}'
-        out_path = self.images_dir / sid / f'{round_number}-{slot}.png'
+        out_path = self.images_dir / sid / f'{round_number}-{slot}.webp'
         try:
             resp = requests.post(f'http://{self.image_host}:{self.image_port}/generate', timeout=600, json=dict(
                 prompt=prompt, seed=abs(hash((sid, slot, round_number))) % (2**31)))
             if not resp.ok:
                 raise RuntimeError(resp.json().get('error', f'HTTP {resp.status_code}'))
-            png_bytes = resp.content
+            webp_bytes = to_webp(resp.content)
             if self.s3_store is not None:
-                url = self.s3_store.upload_png(png_bytes, sid, round_number, slot)
+                url = self.s3_store.upload_image(webp_bytes, sid, round_number, slot)
                 saved_path = None
             else:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_bytes(png_bytes)
-                url = f'/data/images/{sid}/{round_number}-{slot}.png'
+                out_path.write_bytes(webp_bytes)
+                url = f'/data/images/{sid}/{round_number}-{slot}.webp'
                 saved_path = str(out_path)
             with self.lock:
                 s = self.get_session(sid)

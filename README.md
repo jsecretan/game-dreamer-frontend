@@ -8,42 +8,51 @@ A lightweight, Picbreeder-inspired game-ideation frontend that breeds **"Just Ou
 2. **Just-Outside-the-Box Gate**: Every concept is embedded against the ~5k Steam catalog and scored for sweet-spot novelty (not a reskin, not alien math homework), 5-second human fun, and single-mechanic browser-demo feasibility.
 3. **Art (S3 + CloudFront) & Mutations**: Each card gets FLUX.2-klein key art uploaded directly to S3 (`game-breeder-assets`) and served from CloudFront (`https://...`), keeping image traffic off your tunnel and giving ChatGPT/Claude permanent public HTTPS links. Click **Mutate this ↻** for 3 close twist-swaps (keep 90% core, swap the 10% twist) + 3 bold transplants (keep the 10% twist, move to a fresh world).
 4. **Hand Off to Your Agent**: Click **Build Prompt ↗** on any card to get:
-   - The **public CloudFront key-art URL** + one-click **Copy URL** and **Open/Download PNG**.
+   - The **public CloudFront key-art URL** + one-click **Copy URL** and **Open/Download image**.
    - A clean, editable game-building prompt with a toggle between **Single-File Browser Demo** (ideal for ChatGPT Canvas / Claude Artifacts) and **Full Coding Agent Project** (ideal for Claude Code / Cursor / Codex).
    - One-click **Copy Prompt**, **Open in ChatGPT ↗**, and **Open in Claude ↗** buttons (which also copy the prompt to your clipboard as a backup).
 
-## Deploying on the Image Host Behind a Cloudflare Tunnel + S3/CloudFront
+## Deploying on one 16 GB GPU box (current setup: RTX 5060 Ti) behind a Cloudflare Tunnel + S3/CloudFront
 
-1. **Copy `.env.example` → `.env`** and fill in your keys + S3/CloudFront settings:
-   ```bash
-   cp .env.example .env
-   ```
-   ```env
-   OPENAI_API_KEY=sk-...
-   DEEPSEEK_API_KEY=sk-...
-   S3_BUCKET=game-breeder-assets
-   S3_PREFIX=game-dreamer/images
-   CLOUDFRONT_URL=https://assets.yourdomain.com
-   ```
-   Ensure the host has AWS credentials (`~/.aws/credentials` or `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) with `s3:PutObject` on `arn:aws:s3:::game-breeder-assets/game-dreamer/*`. `s3_assets.py` uses `boto3` if installed and automatically falls back to the `aws` CLI — no extra Python packages required, and no object ACLs are sent (compatible with CloudFront Origin Access Control / Bucket Owner Enforced).
+Everything runs locally on the box; no hosted LLM or embedding API is needed. Four systemd user
+units (in `deploy/systemd/`, installed to `~/.config/systemd/user/`, with `loginctl enable-linger`):
 
-2. **One-time Steam dataset cache** (if `data/steam-cache.jsonl` isn't already copied over):
-   ```bash
-   python3 steam_data.py
-   ```
+| Unit | Port | What |
+|---|---|---|
+| `gd-llm` | 8796 | Inkling 2 Mini UD-Q4_K_XL in Unsloth's llama.cpp build: `--n-cpu-moe 99` keeps all experts in RAM, `--parallel 6` serves a whole round at once, `-ub 1024` sends prompt prefill to the GPU |
+| `gd-embed` | 8797 | Qwen3-Embedding-0.6B (Q8_0) on CPU, `--pooling last`, for the Steam novelty index |
+| `gd-image` | 8791 | `image_worker_flux3.py`: FLUX.3 klein, torchao FP8 transformer on GPU, Qwen3-VL text encoder on CPU; starts after `gd-llm` |
+| `gd-frontend` | 8792 | `server.py --images remote`; the tunnel points at `http://localhost:8792` |
 
-3. **Run on the image host** (pointing at the already-running local FLUX worker on `127.0.0.1:8791`):
-   ```bash
-   python3 server.py \
-     --host 127.0.0.1 --port 8792 \
-     --images remote --image-host 127.0.0.1 --image-port 8791 \
-     --s3-bucket game-breeder-assets \
-     --s3-prefix game-dreamer/images \
-     --cloudfront-url https://assets.yourdomain.com
-   ```
-   *(All `--s3-*` and `--cloudfront-url` flags can also just live in `.env`.)*
+VRAM: ~10.7 GB idle with everything loaded; 15.3 GB peak with six prompts prefilling during a 1024² render
+(the app renders 512²). A founding round takes ~4-5 min (ideas stream in as they are judged); decode is
+~5-6 tok/s per slot (~35 tok/s total) because the experts run from system RAM.
 
-4. **Point your Cloudflare Tunnel ingress** at `http://127.0.0.1:8792` (with optional health check on `GET /health`). `server.py` honors `X-Forwarded-Proto` and `X-Forwarded-Host` automatically for same-origin write checks.
+`.env` (chmod 600, gitignored):
+```env
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+AWS_DEFAULT_REGION=us-east-1
+S3_REGION=us-east-1
+S3_BUCKET=game-breeder-assets
+CLOUDFRONT_URL=https://d2ctct16sxzbnd.cloudfront.net
+PUBLIC_URL=https://gamedreamer.interminuslabs.com
+# caps on Inkling's reasoning tokens per request (it ignores enable_thinking, and reasoning_effort
+# barely changes its length)
+LOCAL_THINKING_BUDGET=300
+LOCAL_JUDGE_THINKING_BUDGET=150
+```
+Optional: `IDEA_LLM=openai` (+ `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`) or `EMBED_BACKEND=openai` switch back to
+the hosted models; `LOCAL_LLM_URL` / `EMBED_URL` move the local endpoints.
+
+Images: the worker returns PNG, `server.py` converts it to WebP (quality 85, ~50-80 KB at 512²) and
+uploads it to `s3://game-breeder-assets/game-dreamer/images/<session>/<round>-<slot>.webp` with a one-year
+immutable Cache-Control; the page and the agent hand-off load it straight from CloudFront. The keys need
+`s3:PutObject` on that prefix.
+
+The Steam embedding cache (`data/steam-embeddings-qwen3-embedding-0.6b.npy`) is built on first use (~30 s
+with the embedding server on the GPU, longer on CPU). The novelty thresholds in `novelty.py` are
+calibrated per embedding model.
 
 ### Other Run Modes
 - **Local FLUX worker (auto-spawned from `.venv`)**: `python3 server.py --images auto --port 8792`
@@ -54,13 +63,14 @@ A lightweight, Picbreeder-inspired game-ideation frontend that breeds **"Just Ou
 
 ```text
 server.py              http.server app: sessions, rounds, S3/CloudFront or local image hosting, /health, /api/prompt
-s3_assets.py           S3 PNG uploader (boto3 with automatic aws-cli fallback) -> CloudFront HTTPS URLs
+s3_assets.py           S3 image uploader (boto3 with automatic aws-cli fallback) -> CloudFront HTTPS URLs
 ideas.py               "Just Outside the Box" 90/10 founding & Uzzi mutation prompts
 novelty.py             Steam-embedding shell + peaked novelty/fun/feasibility gate
-embeddings.py          OpenAI text-embedding-3-small cache over Steam dataset
+embeddings.py          Local Qwen3-Embedding (or OpenAI) cache over Steam dataset
 steam_data.py          Steam dataset cache loader
-llm.py                 OpenAI + DeepSeek chat helpers (.env loader)
+llm.py                 Local llama-server (Inkling) + optional OpenAI/DeepSeek chat helpers (.env loader)
 image_worker.py        Optional local FLUX.2-klein worker
-image_worker_flux3.py  Optional remote FLUX worker
+image_worker_flux3.py  FLUX.3 klein worker (FP8, text encoder on CPU)
+deploy/systemd/        User units for the one-box deployment
 static/                Plain HTML/CSS/vanilla JS UI with ChatGPT / Claude / Copy handoff modal
 ```

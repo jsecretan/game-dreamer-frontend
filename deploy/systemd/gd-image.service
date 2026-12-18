@@ -1,0 +1,14 @@
+[Unit]
+Description=Game Dreamer FLUX image worker (:8791, text encoder on CPU)
+# start after Inkling has taken its fixed share of VRAM
+After=gd-llm.service
+Wants=gd-llm.service
+
+[Service]
+WorkingDirectory=/home/jimmy/code/game-dreamer-frontend
+ExecStart=/home/jimmy/code/game-dreamer-frontend/.venv/bin/python /home/jimmy/code/game-dreamer-frontend/image_worker_flux3.py --host 127.0.0.1 --port 8791
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=default.target
