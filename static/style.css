@@ -37,9 +37,6 @@ button:hover,.handoff-btn:hover,.link-btn:hover{filter:brightness(1.08)}button:d
 .inspiration summary{cursor:pointer;color:var(--text);font-weight:600}
 .inspiration p{margin:8px 0 0;font-size:12px}
 .inspiration p strong{color:var(--text)}
-.inspiration ul{margin:6px 0 0;padding-left:16px}
-.inspiration li{margin:2px 0}
-.inspiration .sim{color:var(--pink-dim)}
 .card-actions{margin-top:auto;display:flex;flex-wrap:wrap;gap:8px}
 .card-actions button{flex:1 1 auto;min-width:84px;font-size:12px;padding:10px 8px}
 .card.skeleton{background:var(--panel);border-style:dashed}

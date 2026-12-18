@@ -154,12 +154,9 @@ function inspirationMarkup(insp) {
   if (insp.kind === 'novelty') {
     const scoreLabel = insp.score != null ? `${insp.score}/10` : 'n/a';
     const funPart = insp.fun_score != null ? ` · Fun ${insp.fun_score}/10` : '';
-    const neighbors = (insp.neighbors || [])
-      .map(n => `<li>${esc(n.name)} <span class="sim">${Math.round(n.similarity * 100)}% similar</span></li>`).join('');
     const reasonHtml = insp.reason ? `<p>${esc(insp.reason)}</p>` : '';
     return `<details class="inspiration"><summary>Just-outside check: Novelty ${scoreLabel}${funPart}</summary>` +
-      reasonHtml +
-      (neighbors ? `<p>Nearest real Steam games found:</p><ul>${neighbors}</ul>` : '<p>Novelty check unavailable for this idea.</p>') +
+      (insp.score != null ? reasonHtml : '<p>Novelty check unavailable for this idea.</p>') +
       '</details>';
   }
   if (insp.kind === 'mutation') {
