@@ -26,6 +26,7 @@ import ideas
 import llm
 from s3_assets import S3AssetStore
 from steam_data import load_pool
+from tracking import CLIENT_EVENTS, Tracker
 
 ROOT = Path(__file__).resolve().parent
 
@@ -50,6 +51,18 @@ def new_card(slot):
     return dict(slot=slot, status='pending', title=None, pitch=None, moment=None, mechanics=[],
                 image_prompt=None, source=None, error=None, inspiration=None,
                 image_status='pending', image_url=None, image_path=None, image_error=None)
+
+
+BLENDER_AGENT = ('- 3D assets: where appropriate, make the models in Blender, scripted through its Python API '
+                 '(blender --background --python make_assets.py), export them as .glb, and load them with three.js. '
+                 'Use simple procedural geometry only for things Blender would be overkill for.')
+BLENDER_DEMO = ('- 3D assets: where appropriate, make the models in Blender (script them with its Python API), export them as .glb '
+                'and embed them in the HTML as base64 data URIs so the file stays self-contained; three.js from a CDN is fine. '
+                'If you cannot run Blender, build the models from three.js primitives instead.')
+
+
+def is_3d(style):
+    return '3d' in (style or '').lower()
 
 
 def build_agent_prompt(card, genre, style, public_image_url=None, target='demo'):
@@ -88,6 +101,9 @@ def build_agent_prompt(card, genre, style, public_image_url=None, target='demo')
             '- Use crisp procedural 2D canvas/SVG/CSS art matching the visual reference, simple 1-2 input controls, clear on-screen objective, juicy feedback, score or win/lose state, and instant restart.'
         )
 
+    if is_3d(style):
+        scope_block += '\n' + (BLENDER_AGENT if target == 'agent' else BLENDER_DEMO)
+
     return (
         f'Build a playable browser game based on this concept:\n\n'
         f'Title: {title}\n'
@@ -123,6 +139,21 @@ class App:
                 if s['status'] == 'working':
                     s.update(status='error', error='Server stopped mid-round. Earlier rounds are saved; pick again or reroll.')
                     db.execute('UPDATE sessions SET body=? WHERE id=?', (json.dumps(s), sid))
+        self.tracker = Tracker(self.data / 'dreamer.sqlite3')
+        self._backfill_ideas()
+
+    def _backfill_ideas(self):
+        """Sessions only keep their latest round; copy those cards into the ideas table once."""
+        with self.connect() as db:
+            rows = db.execute('SELECT body FROM sessions').fetchall()
+        for (body,) in rows:
+            s = json.loads(body)
+            for c in s['cards']:
+                if c['status'] == 'text-ready':
+                    self.tracker.record_idea(s['id'], s['round_number'], c['slot'], s['genre'], s['style'], c,
+                                             created_at=s.get('updated_at'))
+                    if c.get('image_status') == 'ready' and c.get('image_url'):
+                        self.tracker.set_image(s['id'], s['round_number'], c['slot'], c['image_url'])
 
     def connect(self):
         return sqlite3.connect(self.data / 'dreamer.sqlite3')
@@ -141,30 +172,48 @@ class App:
 
     # ---- sessions / rounds ----
 
-    def create_session(self, genre, style):
+    def create_session(self, genre, style, meta=None):
         genre, style = (genre or '').strip(), (style or '').strip()
         if not 1 <= len(genre) <= 60 or not 1 <= len(style) <= 60:
             raise ValueError('Pick a genre and a style (1-60 characters each).')
         s = dict(id=uid(), genre=genre, style=style, status='working', error=None,
                  progress='Dreaming up six concepts…', round_number=0,
                  cards=[new_card(i) for i in range(6)], parent=None, archive=[], selection_history=[],
-                 created_at=time.time())
+                 created_at=time.time(), round_started_at=time.time())
         self.save_session(s)
+        self.tracker.log('session_start', s['id'], meta, genre=genre, style=style)
         self.round_worker.submit(self._run_founding_round, s['id'])
         return s
 
-    def reroll(self, sid):
+    def branch(self, iid, meta=None):
+        """Start a new session from someone's showcased idea: its first round mutates that idea."""
+        idea = self.tracker.get_idea(iid)
+        parent = dict(title=idea['title'], pitch=idea['pitch'], moment=idea.get('moment'), mechanics=idea.get('mechanics') or [])
+        s = dict(id=uid(), genre=idea['genre'], style=idea['style'], status='working', error=None,
+                 progress=f'Branching "{idea["title"]}"…', round_number=0,
+                 cards=[new_card(i) for i in range(6)], parent=parent,
+                 archive=[dict(title=parent['title'], pitch=parent['pitch'])],
+                 selection_history=[dict(title=parent['title'], pitch=parent['pitch'])],
+                 created_at=time.time(), round_started_at=time.time(), branched_from=iid)
+        self.save_session(s)
+        self.tracker.log('branch', s['id'], meta, idea=iid, title=idea['title'], from_session=idea['session_id'])
+        self.round_worker.submit(self._run_mutation_round, s['id'], parent)
+        return s
+
+    def reroll(self, sid, meta=None):
         with self.lock:
             s = self.get_session(sid)
             if s['status'] == 'working':
                 raise ValueError('A round is already generating.')
             s.update(status='working', error=None, progress='Dreaming up a fresh set of six…',
-                      round_number=s['round_number'] + 1, cards=[new_card(i) for i in range(6)], parent=None)
+                      round_number=s['round_number'] + 1, cards=[new_card(i) for i in range(6)], parent=None,
+                      round_started_at=time.time())
             self.save_session(s)
+        self.tracker.log('reroll', sid, meta, round=s['round_number'])
         self.round_worker.submit(self._run_founding_round, sid)
         return s
 
-    def mutate(self, sid, slot):
+    def mutate(self, sid, slot, meta=None):
         with self.lock:
             s = self.get_session(sid)
             if s['status'] != 'ready':
@@ -176,8 +225,10 @@ class App:
             s['selection_history'].append(dict(title=parent['title'], pitch=parent['pitch']))
             s['selection_history'] = s['selection_history'][-12:]
             s.update(status='working', error=None, progress=f'Mutating "{card["title"]}"…',
-                      round_number=s['round_number'] + 1, cards=[new_card(i) for i in range(6)], parent=parent)
+                      round_number=s['round_number'] + 1, cards=[new_card(i) for i in range(6)], parent=parent,
+                      round_started_at=time.time())
             self.save_session(s)
+        self.tracker.log('mutate', sid, meta, round=s['round_number'], slot=slot, title=parent['title'])
         self.round_worker.submit(self._run_mutation_round, sid, parent)
         return s
 
@@ -224,6 +275,12 @@ class App:
             ready = sum(1 for c in s['cards'] if c['status'] != 'pending')
             s['progress'] = f'{ready} of 6 ideas ready…'
             self.save_session(s)
+        since = round(time.time() - s.get('round_started_at', time.time()), 1)
+        if err:
+            self.tracker.log('idea_failed', sid, round=s['round_number'], slot=slot, seconds=since, error=err[:300])
+        else:
+            self.tracker.record_idea(sid, s['round_number'], slot, s['genre'], s['style'], idea)
+            self.tracker.log('idea', sid, round=s['round_number'], slot=slot, seconds=since, title=idea['title'])
         if not err and self.image_port:
             self.image_dispatch.submit(self._generate_image, sid, slot, s['round_number'])
 
@@ -236,12 +293,15 @@ class App:
             else:
                 s.update(status='ready', progress=f'{ok} of 6 ideas ready.' + ('' if ok == 6 else ' Some slots failed; reroll to retry them.'))
             self.save_session(s)
+        self.tracker.log('round_done', sid, round=s['round_number'], ok=ok,
+                         seconds=round(time.time() - s.get('round_started_at', time.time()), 1))
 
     def _round_failed(self, sid, exc):
         with self.lock:
             s = self.get_session(sid)
             s.update(status='error', error=f'Round failed: {exc}')
             self.save_session(s)
+        self.tracker.log('round_failed', sid, round=s['round_number'], error=str(exc)[:300])
 
     def _generate_image(self, sid, slot, round_number):
         with self.lock:
@@ -254,6 +314,7 @@ class App:
             return
         prompt = f'{style} style. {image_prompt}'
         out_path = self.images_dir / sid / f'{round_number}-{slot}.webp'
+        t0 = time.time()
         try:
             resp = requests.post(f'http://{self.image_host}:{self.image_port}/generate', timeout=600, json=dict(
                 prompt=prompt, seed=abs(hash((sid, slot, round_number))) % (2**31),
@@ -274,12 +335,15 @@ class App:
                 if s['round_number'] == round_number:
                     s['cards'][slot].update(image_status='ready', image_url=url, image_path=saved_path)
                     self.save_session(s)
+            self.tracker.set_image(sid, round_number, slot, url)
+            self.tracker.log('image', sid, round=round_number, slot=slot, seconds=round(time.time() - t0, 1))
         except Exception as exc:
             with self.lock:
                 s = self.get_session(sid)
                 if s['round_number'] == round_number:
                     s['cards'][slot].update(image_status='error', image_error=str(exc)[:300])
                     self.save_session(s)
+            self.tracker.log('image_failed', sid, round=round_number, slot=slot, error=str(exc)[:300])
 
     def public_session(self, s, base_url=None):
         s = copy.deepcopy(s)
@@ -324,6 +388,11 @@ def handler(app):
             host = (self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').split(',')[0].strip()
             return f'{proto}://{host}' if host else ''
 
+        def meta(self):
+            ip = (self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+                  or self.client_address[0])
+            return dict(ip=ip, country=self.headers.get('CF-IPCountry'))
+
         def send(self, code, body, mime='application/json', *, public_asset=False):
             data = json.dumps(body).encode() if mime == 'application/json' else body
             self.send_response(code)
@@ -355,7 +424,7 @@ def handler(app):
             path = url.path
             base_url = self.request_base_url()
             try:
-                if path == '/':
+                if path == '/' or (path.startswith('/s/') and path.count('/') == 2):
                     self.send_file(ROOT / 'static' / 'index.html')
                 elif path == '/health':
                     self.send(200, dict(ok=True, s3=bool(app.s3_store),
@@ -364,6 +433,8 @@ def handler(app):
                     self.send_file(safe_join(ROOT / 'static', path[len('/static/'):]))
                 elif path.startswith('/data/images/'):
                     self.send_file(safe_join(ROOT / 'data' / 'images', path[len('/data/images/'):]), public_asset=True)
+                elif path == '/api/showcase':
+                    self.send(200, dict(ideas=app.tracker.showcase(5)))
                 elif path.startswith('/api/session/'):
                     sid = path.rsplit('/', 1)[-1]
                     self.send(200, app.public_session(app.get_session(sid), base_url=base_url))
@@ -394,11 +465,24 @@ def handler(app):
                 if not isinstance(body, dict):
                     raise ValueError('Expected a JSON object.')
                 if self.path == '/api/session':
-                    result = app.public_session(app.create_session(body.get('genre'), body.get('style')), base_url=base_url)
+                    result = app.public_session(app.create_session(body.get('genre'), body.get('style'), self.meta()), base_url=base_url)
                 elif self.path == '/api/reroll':
-                    result = app.public_session(app.reroll(body['session_id']), base_url=base_url)
+                    result = app.public_session(app.reroll(body['session_id'], self.meta()), base_url=base_url)
                 elif self.path == '/api/mutate':
-                    result = app.public_session(app.mutate(body['session_id'], int(body['slot'])), base_url=base_url)
+                    result = app.public_session(app.mutate(body['session_id'], int(body['slot']), self.meta()), base_url=base_url)
+                elif self.path == '/api/branch':
+                    result = app.public_session(app.branch(str(body['idea_id']), self.meta()), base_url=base_url)
+                elif self.path == '/api/event':
+                    kind = body.get('kind')
+                    if kind not in CLIENT_EVENTS:
+                        raise ValueError('Unknown event.')
+                    sid = body.get('session_id')
+                    extra = dict(slot=body['slot']) if isinstance(body.get('slot'), int) else {}
+                    if kind == 'page_view':
+                        extra.update(ua=(self.headers.get('User-Agent') or '')[:160],
+                                     ref=(self.headers.get('Referer') or '')[:200])
+                    app.tracker.log(kind, sid if isinstance(sid, str) and len(sid) <= 32 else None, self.meta(), **extra)
+                    result = dict(ok=True)
                 else:
                     return self.send(404, {'error': 'Not found'})
                 self.send(200, result)

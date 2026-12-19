@@ -13,6 +13,17 @@ async function api(path, body) {
   if (!response.ok) throw new Error(data.error || 'Request failed');
   return data;
 }
+function track(kind, extra = {}) {
+  fetch('/api/event', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({kind, session_id: session ? session.id : null, ...extra})}).catch(() => {});
+}
+function sessionPath(id) { return `/s/${id}`; }
+function showSession(s) {
+  session = s;
+  localStorage.setItem('game-dreamer-frontend-session', s.id);
+  if (location.pathname !== sessionPath(s.id)) history.pushState({sid: s.id}, '', sessionPath(s.id));
+  watchSession();
+}
 function error(message) { $('error').hidden = !message; $('error').textContent = message || ''; }
 
 function isPublicUrl(url) {
@@ -69,6 +80,12 @@ function composePrompt(card, genre, style, publicImageUrl, target) {
         '- Use crisp procedural 2D canvas/SVG/CSS art matching the visual reference, simple 1-2 input controls, clear on-screen objective, juicy feedback, score or win/lose state, and instant restart.',
       ].join('\n');
 
+  const blender = /3d/i.test(style || '')
+    ? '\n' + (target === 'agent'
+      ? '- 3D assets: where appropriate, make the models in Blender, scripted through its Python API (blender --background --python make_assets.py), export them as .glb, and load them with three.js. Use simple procedural geometry only for things Blender would be overkill for.'
+      : '- 3D assets: where appropriate, make the models in Blender (script them with its Python API), export them as .glb and embed them in the HTML as base64 data URIs so the file stays self-contained; three.js from a CDN is fine. If you cannot run Blender, build the models from three.js primitives instead.')
+    : '';
+
   return [
     'Build a playable browser game based on this concept:',
     '',
@@ -80,7 +97,7 @@ function composePrompt(card, genre, style, publicImageUrl, target) {
     'Core Mechanics:',
     mechLines,
     artBlock,
-    scopeBlock,
+    scopeBlock + blender,
   ].join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
@@ -125,9 +142,7 @@ function initSetup() {
     error(null);
     if (!picked.genre || !picked.style) return error('Pick (or type) both a genre and a style.');
     try {
-      session = await api('/api/session', {genre: picked.genre, style: picked.style});
-      localStorage.setItem('game-dreamer-frontend-session', session.id);
-      watchSession();
+      showSession(await api('/api/session', {genre: picked.genre, style: picked.style}));
     } catch (err) { error(err.message); }
   };
 }
@@ -175,14 +190,15 @@ function cardMarkup(card, index) {
   }
   const imgClass = card.image_status === 'ready' ? '' : card.image_status === 'error' ? 'error' : card.image_status === 'disabled' ? '' : 'loading';
   const img = card.image_status === 'ready' ? `<img src="${esc(card.image_url)}" alt="${esc(card.title)}">` : '';
-  const momentHtml = card.moment ? `<p class="moment">“${esc(card.moment)}”</p>` : '';
+  const momentHtml = card.moment ? `<blockquote class="moment">${esc(card.moment)}</blockquote>` : '';
+  const mechs = card.mechanics || [];
   return `<article class="card" data-slot="${index}">
     <div class="card-image ${imgClass}">${img}</div>
     <div class="card-body">
       <h3>${esc(card.title)}</h3>
       <p class="pitch">${esc(card.pitch)}</p>
       ${momentHtml}
-      <ul class="mechanics">${(card.mechanics || []).map(m => `<li>${esc(m)}</li>`).join('')}</ul>
+      ${mechs.length ? `<details class="mechanics"><summary>How it plays · ${mechs.length}</summary><ul>${mechs.map(m => `<li>${esc(m)}</li>`).join('')}</ul></details>` : ''}
       ${inspirationMarkup(card.inspiration)}
       <div class="card-actions">
         <button class="quiet mutate-btn" data-slot="${index}">Mutate this ↻</button>
@@ -220,11 +236,15 @@ function renderCards() {
 function renderSession() {
   $('setup').hidden = true; $('garden').hidden = false;
   $('round-label').textContent = `${esc(session.genre).toUpperCase()} · ${esc(session.style).toUpperCase()} · ROUND ${session.round_number + 1}`;
-  $('round-title').textContent = session.parent ? `Variations on "${session.parent.title}"` : 'Six possibilities.';
+  $('round-title').textContent = session.parent ? `${session.branched_from && session.round_number === 0 ? 'Branched from' : 'Variations on'} "${session.parent.title}"` : 'Six possibilities.';
   $('brief').textContent = session.progress || '';
   error(session.status === 'error' ? session.error : null);
   renderCards();
   const busy = session.status === 'working';
+  const total = session.cards.length * 2;
+  const done = session.cards.reduce((n, c) => n + (c.status !== 'pending') + (c.status === 'error' || ['ready', 'error', 'disabled'].includes(c.image_status)), 0);
+  $('progress').hidden = !stillActive(session);
+  $('progress-bar').style.width = `${Math.max(4, 100 * done / total)}%`;
   $('reroll').disabled = busy; $('reset').disabled = false;
 }
 
@@ -291,6 +311,7 @@ function refreshExportModal(forcePromptReset = true) {
 
 function openExportModal(slot) {
   activeExportSlot = slot;
+  track('export_open', {slot});
   lastExportImageUrl = null;
   $('handoff-status').textContent = '';
   $('export-panel').hidden = false;
@@ -319,46 +340,95 @@ function initExportModal() {
 
   $('copy-prompt').onclick = async () => {
     const ok = await copyText($('export-prompt').value);
+    track('copy_prompt', {slot: activeExportSlot});
     $('handoff-status').textContent = ok ? 'Full prompt copied to clipboard — paste it into any coding agent!' : 'Could not copy automatically — select the text box and press Ctrl/Cmd+C.';
   };
 
   $('copy-image-url').onclick = async () => {
     const ok = await copyText($('export-image-url').value);
+    track('copy_image_url', {slot: activeExportSlot});
     $('handoff-status').textContent = ok ? 'Image URL copied to clipboard.' : 'Could not copy image URL.';
   };
 
   // Also copy prompt to clipboard on ChatGPT/Claude click as a seamless backup if a browser/site truncates long ?q= URLs
   $('open-chatgpt').onclick = () => {
     updateAgentLinks();
+    track('open_chatgpt', {slot: activeExportSlot});
     copyText($('export-prompt').value);
     $('handoff-status').textContent = 'Opening ChatGPT (also copied prompt to clipboard as backup).';
   };
   $('open-claude').onclick = () => {
     updateAgentLinks();
+    track('open_claude', {slot: activeExportSlot});
     copyText($('export-prompt').value);
     $('handoff-status').textContent = 'Opening Claude (also copied prompt to clipboard as backup).';
   };
 }
 
-function resetToSetup() {
+function showSetup() {
   clearInterval(sessionTimer);
   session = null;
   closeExportModal();
-  localStorage.removeItem('game-dreamer-frontend-session');
   $('garden').hidden = true; $('setup').hidden = false; error(null);
+  loadShowcase();
 }
 
-async function resumeIfSaved() {
-  const saved = localStorage.getItem('game-dreamer-frontend-session');
-  if (!saved) return;
+function resetToSetup() {
+  localStorage.removeItem('game-dreamer-frontend-session');
+  if (location.pathname !== '/') history.pushState({}, '', '/');
+  showSetup();
+}
+
+async function loadShowcase() {
   try {
-    session = await api(`/api/session/${saved}`);
+    const {ideas} = await api('/api/showcase');
+    $('showcase').hidden = !ideas.length;
+    $('hero-art').innerHTML = ideas.slice(0, 3).map((idea, i) => `<img class="fan fan-${i}" src="${esc(idea.image_url)}" alt="">`).join('');
+    $('showcase-cards').innerHTML = ideas.map(idea => `<article class="mini-card">
+      <img src="${esc(idea.image_url)}" alt="${esc(idea.title)}" loading="lazy">
+      <div class="mini-body">
+        <div class="eyebrow">${esc(idea.genre).toUpperCase()} · ${esc(idea.style).toUpperCase()}</div>
+        <h3>${esc(idea.title)}</h3>
+        <p>${esc(idea.pitch || '')}</p>
+        <button class="quiet branch-btn" data-id="${esc(idea.id)}">Branch this ↻</button>
+      </div></article>`).join('');
+    $('showcase-cards').querySelectorAll('.branch-btn').forEach(b => b.onclick = () => doBranch(b.dataset.id, b));
+  } catch { $('showcase').hidden = true; }
+}
+
+async function doBranch(ideaId, button) {
+  error(null);
+  button.disabled = true;
+  try { showSession(await api('/api/branch', {idea_id: ideaId})); }
+  catch (err) { error(err.message); button.disabled = false; }
+}
+
+async function openFromLocation() {
+  const m = location.pathname.match(/^\/s\/([0-9a-f]{6,32})$/);
+  const sid = m ? m[1] : (location.pathname === '/' ? localStorage.getItem('game-dreamer-frontend-session') : null);
+  if (!sid) return showSetup();
+  try {
+    session = await api(`/api/session/${sid}`);
+    localStorage.setItem('game-dreamer-frontend-session', sid);
+    if (location.pathname !== sessionPath(sid)) history.replaceState({sid}, '', sessionPath(sid));
     watchSession();
-  } catch { localStorage.removeItem('game-dreamer-frontend-session'); }
+  } catch {
+    if (localStorage.getItem('game-dreamer-frontend-session') === sid) localStorage.removeItem('game-dreamer-frontend-session');
+    history.replaceState({}, '', '/');
+    showSetup();
+    if (m) error('That session link was not found.');
+  }
 }
 
 initSetup();
 initExportModal();
 $('reroll').onclick = doReroll;
 $('reset').onclick = resetToSetup;
-resumeIfSaved();
+$('copy-link').onclick = async () => {
+  const ok = await copyText(`${location.origin}${sessionPath(session.id)}`);
+  $('copy-link').textContent = ok ? 'Link copied ✓' : 'Copy failed';
+  setTimeout(() => { $('copy-link').textContent = 'Copy link 🔗'; }, 1800);
+};
+window.addEventListener('popstate', openFromLocation);
+track('page_view');
+openFromLocation();

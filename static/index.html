@@ -3,14 +3,24 @@
 <body><header><a href="/" class="brand"><span class="mark">✶</span> GAME DREAMER</a><span class="eyebrow">BREED THE IDEA · HAND OFF TO YOUR AGENT</span></header>
 <main>
 <section id="setup" class="setup">
+  <div class="hero">
+  <div class="hero-copy">
   <div class="eyebrow pink">START WITH A BRIEF</div>
-  <h1>What kind of game<br>should we dream up?</h1>
-  <p>Pick a genre and a visual style. We'll ground six concepts in real Steam games — 90% familiar fun, 10% one bold twist — generate key art, and give you a ready-to-paste prompt + public image link for ChatGPT, Claude, or any coding agent.</p>
-  <form id="start">
+  <h1>What kind of game<br>should we <em>dream up?</em></h1>
+  <p>Pick a genre and a visual style. We'll ground six concepts in real Steam games — 90% familiar fun, 10% one bold twist — paint key art for each, and hand you a ready-to-paste prompt for ChatGPT, Claude, or any coding agent.</p>
+  </div>
+  <div id="hero-art" class="hero-art" aria-hidden="true"></div>
+  </div>
+  <form id="start" class="brief">
     <div class="field"><label>Genre</label><div id="genre-pills" class="pills"></div><input id="genre-other" class="other" type="text" placeholder="Or type your own genre…" maxlength="60" hidden></div>
     <div class="field"><label>Style</label><div id="style-pills" class="pills"></div><input id="style-other" class="other" type="text" placeholder="Or type your own style…" maxlength="60" hidden></div>
-    <button type="submit">Dream up six ideas <span>↗</span></button>
+    <button type="submit" class="go">Dream up six ideas <span>↗</span></button>
   </form>
+  <div id="showcase" class="showcase" hidden>
+    <div class="eyebrow pink">FRESH FROM THE DREAMER</div>
+    <h2>Recently dreamed — branch one and keep going</h2>
+    <div id="showcase-cards" class="showcase-cards"></div>
+  </div>
 </section>
 
 <div id="notice" class="notice" role="status" aria-live="polite"></div>
@@ -18,8 +28,8 @@
 
 <section id="garden" hidden>
   <div class="round-heading">
-    <div><div class="eyebrow pink" id="round-label"></div><h2 id="round-title">Six possibilities.</h2><p id="brief"></p></div>
-    <div class="round-actions"><button class="quiet" id="reroll">Reroll ↻</button><button class="quiet" id="reset">New Game</button></div>
+    <div><div class="eyebrow pink" id="round-label"></div><h2 id="round-title">Six possibilities.</h2><p id="brief"></p><div class="progress" id="progress" hidden><span id="progress-bar"></span></div></div>
+    <div class="round-actions"><button class="quiet" id="copy-link" title="This page's address brings you back to this session">Copy link 🔗</button><button class="quiet" id="reroll">Reroll ↻</button><button class="quiet" id="reset">New Game</button></div>
   </div>
   <div id="cards" class="cards"></div>
 </section>

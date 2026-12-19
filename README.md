@@ -58,6 +58,24 @@ calibrated per embedding model.
 - **Text-only (no GPU)**: `python3 server.py --images off --port 8792`
 - **Local images without S3**: omit `S3_BUCKET` and optionally set `--public-url https://your-tunnel-domain.com` (images are served from `/data/images/*` with `Access-Control-Allow-Origin: *`).
 
+## Usage history, showcase, session links
+
+Everything lives in one SQLite file, `data/app/dreamer.sqlite3`:
+- `sessions`: each session's current round (overwritten every round).
+- `ideas`: every idea ever generated, with its key-art URL. Feeds the home-page showcase (the best-scored
+  idea from each of the five most recent rounds) and the **Branch this** button, which starts a new
+  session whose first round mutates that idea. To pull an idea off the showcase:
+  `UPDATE ideas SET hidden=1 WHERE id='<session>-<round>-<slot>'`.
+- `events`: starts, rerolls, mutations, branches, round and image timings and failures, and page views,
+  copy-prompt and open-in-ChatGPT/Claude clicks. Visitors are a salted SHA-256 of the IP (salt in
+  `data/app/visitor-salt`); raw IPs are not stored. Country comes from Cloudflare's `CF-IPCountry`.
+
+`python stats.py` prints visitors, rounds per day, round timings, failures and recent actions;
+`python stats.py --session <id>` shows one session's full history.
+
+Every session has a permanent address, `/s/<session id>`. The **Copy link** button copies it. Anyone with
+the link can view the session and continue it.
+
 ## Files
 
 ```text
@@ -67,6 +85,8 @@ ideas.py               "Just Outside the Box" 90/10 founding & Uzzi mutation pro
 novelty.py             Steam-embedding shell + peaked novelty/fun/feasibility gate
 embeddings.py          Local Qwen3-Embedding (or OpenAI) cache over Steam dataset
 steam_data.py          Steam dataset cache loader
+tracking.py            events + ideas tables (usage history, showcase, branching)
+stats.py               command-line usage report
 llm.py                 Local llama-server (MiniCPM5 / Inkling) + optional OpenAI/DeepSeek chat helpers (.env loader)
 image_worker.py        Optional local FLUX.2-klein worker
 image_worker_flux3.py  FLUX.3 klein worker (FP8, text encoder on CPU)
