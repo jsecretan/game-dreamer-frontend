@@ -166,14 +166,6 @@ function watchSession() {
 
 function inspirationMarkup(insp) {
   if (!insp) return '';
-  if (insp.kind === 'novelty') {
-    const scoreLabel = insp.score != null ? `${insp.score}/10` : 'n/a';
-    const funPart = insp.fun_score != null ? ` · Fun ${insp.fun_score}/10` : '';
-    const reasonHtml = insp.reason ? `<p>${esc(insp.reason)}</p>` : '';
-    return `<details class="inspiration"><summary>Just-outside check: Novelty ${scoreLabel}${funPart}</summary>` +
-      (insp.score != null ? reasonHtml : '<p>Novelty check unavailable for this idea.</p>') +
-      '</details>';
-  }
   if (insp.kind === 'mutation') {
     const badge = (insp.score != null && insp.fun_score != null) ? ` (Novelty ${insp.score}/10 · Fun ${insp.fun_score}/10)` : '';
     return `<details class="inspiration"><summary>Mutated from${badge}</summary><p><strong>${esc(insp.title)}</strong></p><p>${esc(insp.pitch)}</p></details>`;
