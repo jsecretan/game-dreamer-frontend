@@ -167,8 +167,7 @@ function watchSession() {
 function inspirationMarkup(insp) {
   if (!insp) return '';
   if (insp.kind === 'mutation') {
-    const badge = (insp.score != null && insp.fun_score != null) ? ` (Novelty ${insp.score}/10 · Fun ${insp.fun_score}/10)` : '';
-    return `<details class="inspiration"><summary>Mutated from${badge}</summary><p><strong>${esc(insp.title)}</strong></p><p>${esc(insp.pitch)}</p></details>`;
+    return `<details class="inspiration"><summary>Mutated from</summary><p><strong>${esc(insp.title)}</strong></p><p>${esc(insp.pitch)}</p></details>`;
   }
   return '';
 }
