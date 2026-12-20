@@ -9,7 +9,9 @@ let activeExportSlot = null, activeExportTarget = 'demo';
 
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-  const data = await response.json();
+  let data;
+  try { data = await response.json(); }
+  catch { throw new Error(`The server hit a problem (HTTP ${response.status}). Try again in a moment.`); }
   if (!response.ok) throw new Error(data.error || 'Request failed');
   return data;
 }

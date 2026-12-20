@@ -9,6 +9,7 @@ Look at it with `python stats.py` on the box."""
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import secrets
 import sqlite3
@@ -63,8 +64,14 @@ class Tracker:
             os.chmod(salt_file, 0o600)
         self.salt = salt_file.read_text().strip()
 
+    @contextmanager
     def connect(self):
-        return sqlite3.connect(self.db_path, timeout=15)
+        db = sqlite3.connect(self.db_path, timeout=15)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def visitor(self, ip):
         return hashlib.sha256(f'{self.salt}:{ip}'.encode()).hexdigest()[:16] if ip else None

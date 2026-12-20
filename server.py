@@ -4,6 +4,7 @@ then export a ready-to-paste prompt + public key-art URL directly to ChatGPT, Cl
 coding agent — with zero server-side build execution."""
 import argparse
 import atexit
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -141,6 +142,22 @@ class App:
                     db.execute('UPDATE sessions SET body=? WHERE id=?', (json.dumps(s), sid))
         self.tracker = Tracker(self.data / 'dreamer.sqlite3')
         self._backfill_ideas()
+        self._resume_images()
+
+    def _resume_images(self):
+        """Re-queue key art that was still pending when the server last stopped."""
+        if not self.image_port:
+            return
+        with self.connect() as db:
+            rows = db.execute('SELECT body FROM sessions').fetchall()
+        for (body,) in rows:
+            s = json.loads(body)
+            if s['status'] != 'ready':
+                continue
+            for c in s['cards']:
+                if c['status'] == 'text-ready' and c.get('image_status') == 'pending':
+                    print(f"Re-queueing image {s['id']} round {s['round_number']} slot {c['slot']}", flush=True)
+                    self.image_dispatch.submit(self._generate_image, s['id'], c['slot'], s['round_number'])
 
     def _backfill_ideas(self):
         """Sessions only keep their latest round; copy those cards into the ideas table once."""
@@ -155,8 +172,15 @@ class App:
                     if c.get('image_status') == 'ready' and c.get('image_url'):
                         self.tracker.set_image(s['id'], s['round_number'], c['slot'], c['image_url'])
 
+    @contextmanager
     def connect(self):
-        return sqlite3.connect(self.data / 'dreamer.sqlite3')
+        """Commit on success, roll back on error, and always close (a bare sqlite3 `with` never closes)."""
+        db = sqlite3.connect(self.data / 'dreamer.sqlite3', timeout=15)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
 
     def save_session(self, s):
         s['updated_at'] = time.time()
