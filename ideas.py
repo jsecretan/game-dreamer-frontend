@@ -1,361 +1,310 @@
-"""Round planning: generate "Just Outside the Box" (MAYA / Uzzi) browser-game concepts grounded in
-real Steam games, score them for sweet-spot novelty + human fun + feasibility, and refine any slot
-that falls inside the box (reskin) or too far out (overwrought math homework).
+"""Round planning: small browser-game ideas inspired by Wikipedia subjects.
 
-Each concept is JSON: {title, pitch, moment, mechanics: [str, ...], image_prompt}.
+Each idea starts from one subject in the pool (subjects.py): a creature, place, machine, craft,
+phenomenon. The subject is inspiration, not a brief: the game may borrow how it moves, works, looks
+or feels without simulating it. The game is mostly familiar, simple play with a smaller fresh part.
 
-Founding-round grounding (90% familiar core + 10% one bold twist):
-  - Sample 6 distinct real Steam games relevant to the genre/style (`embeddings.weighted_sample`),
-    plus 6 distinct concrete everyday settings (`THEMES`) and 6 distinct human-tension twist engines
-    (`EMOTIONAL_HOOKS`) without replacement so the 6 slots never collapse onto the same LLM trope.
-  - For each slot, pull ~10 real Steam neighbors around that seed. The seed supplies the proven,
-    instantly-fun ~90% core feel; the 10 neighbors define "the box" of expected clichés; the LLM
-    keeps the simple, legible core and injects ONE bold ~10% twist + one concrete player anecdote
-    (`moment`) a friend would tell afterwards.
+Every slot runs three steps:
+  1. brainstorm: ten short concepts (title, plays_like, one-sentence idea) for the subject;
+  2. pick: judge.py chooses the most interesting one that is not a known game, a toy or too complex;
+  3. write-up: the chosen concept becomes the full card (pitch, mechanics, image prompt).
 
-Mutation-round recombination (Uzzi-style):
-  - 3 `close` slots keep the parent's ~90% core & setting intact and swap ONLY the 10% twist using
-    3 distinct `EMOTIONAL_HOOKS`.
-  - 3 `remix` slots preserve the parent's signature 10% twist and transplant it into 3 fresh
-    concrete settings (`THEMES`) + classic arcade verbs (`VERBS`).
+Founding round: six far-apart subjects, nudged toward the genre, one brainstorm each.
+Mutation round (Mutate, or Branch from the showcase), six slots:
+  - 3 'variation' slots share one brainstorm on the parent's subject (with the SSoT random-string
+    trick); the picker takes three that play differently from each other;
+  - 2 'step' slots walk one step to a related subject;
+  - 1 'wander' slot walks three steps out.
 
-Just-Outside-the-Box Gate (`novelty.score`):
-  - Independently embeds each candidate against the ~5k Steam corpus, finds its 5 nearest real
-    neighbors + embedding shell band, and checks three bars: sweet-spot novelty (>= 6, not a
-    reskin), human fun / 5-second grasp (>= 6, not dry LLM math homework), and browser-demo
-    feasibility. Rejected attempts get targeted feedback and retry up to MAX_ATTEMPTS times; if
-    none clear all bars, `novelty.maya_rank()` picks the closest sweet-spot attempt.
+Each idea is JSON: {title, plays_like, pitch, mechanics: [str], image_prompt}, plus `inspiration` with the
+subject trail and the picker's reason.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import random
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import sys
 
+import judge
 from llm import generate_text as chat_text
-import embeddings
-import novelty
+import subjects
 
-MAX_ATTEMPTS = 3
-NOVELTY_THRESHOLD = 6  # out of 10 (sweet spot: 7-9, not reskin <=4)
-FUN_THRESHOLD = 6      # out of 10 (5-second grasp + genuine human fun, not math homework)
+N_CONCEPTS = 10
+KEEP_CANDIDATES = False  # bench only: keep the brainstormed list in inspiration
+FORMS_PER_BRAINSTORM = 5
 
-# Classic, immediately legible arcade/puzzle shapes (the 90% familiar muscle memory).
-VERBS = ['dodge projectiles while chasing a moving target', 'match colors or shapes before time runs out',
-         'stack or arrange pieces without toppling them', 'herd scattered objects into a goal area',
-         'time a jump or swing to cross a gap', 'grow or shrink to fit through obstacles',
-         'collect items while avoiding patrolling enemies', 'push or pull objects to solve a spatial puzzle',
-         'defend a point from waves of approaching threats', 'chain matching tiles together before they run out',
-         'balance on a shifting or tilting surface', 'race the clock to reach a goal before it expires',
-         'catch and fling objects at moving targets', 'steer through tight gaps while picking up loot']
+# Familiar kinds of play (the mostly-familiar part). Each brainstorm is offered a different handful so
+# a round doesn't collapse onto one form; the model may use any other familiar kind that suits the subject.
+FORMS = ['lane-dodging runner', 'endless climber', 'one-button timing game', 'rhythm tapper', 'match-three',
+         'sliding-block puzzle', 'pipe or path connecting puzzle', 'sorting or packing puzzle', 'spot-the-difference',
+         'memory pairs', 'top-down chase', 'stealth past patrols', 'tower defense', 'wave survival arena',
+         'catch the falling things', 'aim-and-launch physics', 'stacking and balancing', 'herding into a pen',
+         'whack-a-mole reaction game', 'racing against the clock', 'steering through a scrolling course',
+         'side-scrolling platformer', 'grid-based turn puzzle', 'territory capture', 'gravity flip', 'tilt maze',
+         'conveyor sorting', 'hide and seek', 'fishing and reeling', 'drawing a line for something to follow',
+         'escort or protect a moving thing', 'build-a-path before it arrives']
 
-# Distinct human-tension twist engines (the 10% bold twist) — sampled without replacement across
-# slots so a round never collapses onto 6 copies of "blindfolded" or "suspicion meter".
-EMOTIONAL_HOOKS = [
-    'push-your-luck greed: you can always cash out safely now, or stay one second longer for double loot while everything gets riskier',
-    'comic panic and plate-spinning: fixing one small mess immediately triggers a funny chain reaction somewhere else on screen',
-    'weaponized mistakes: every miss, spill, or crash stays on screen and becomes either a hazard or a tool you can exploit',
-    'rule-breaking combo snowball: one tiny familiar rule can be bent or stacked until scores and chaos explode wildly',
-    'risk-reversal chicken: the dangerous threat is also your fastest shortcut or scoring multiplier if you graze it closely',
-    'slapstick physics recoil: every action kicks you backward or tilts the whole scene, turning movement itself into a juggling act',
-    'sly bluffing or hiding evidence: you are getting away with something cheeky while a patrolling watcher sweeps the screen',
-    'shrinking safe zone / creeping clutter: your own past actions or trophies physically fill the room until you have to weave around them',
-    'shared one-button coupling: one simple input controls two things at once that want opposite outcomes',
-    'sabotaging your future self: the easy move right now leaves an obstacle or debt you have to survive ten seconds later',
-    'mischievous rival stealing your goal: a cheeky AI pest keeps grabbing, nudging, or swapping the very thing you are aiming for',
-    'fragile high-value cargo: the better your haul gets, the heavier, wobblier, or noisier you become on the way back',
-]
+SSOT = ('First write a random string of letters and digits into random_string, then use different parts '
+        'of it to make each of your creative choices, so you do not settle on the first ideas that come '
+        'to mind.')
 
-# Concrete, instantly recognizable everyday settings (zero abstract/surreal mood fluff).
-THEMES = ['a chaotic late-night diner kitchen', 'a cozy neighborhood bakery', 'a shady back-alley pawn shop',
-          'a retro neon arcade', 'a creaky Victorian diving bell', 'a haunted hotel front desk',
-          'a busy harbor control tower', 'a bustling subway platform', 'a desert roadside gas station',
-          'a candy factory conveyor floor', 'a pirate deck in a storm', 'a backyard greenhouse',
-          'a chaotic movie stunt set', 'a carnival midway booth', 'a snowed-in mountain cabin',
-          'a cluttered robot repair shop', 'a midnight antique auction', 'a corner dive-bar card table']
+SYSTEM = ('You design small, simple browser games that people get within seconds. You favour one '
+          'satisfying action over clever systems, and plain words over hype. Write in English only.')
 
-SSOT = ('First generate a complex random string between <random_string> and </random_string> tags. '
-        'Manipulate different segments of that string to make each creative choice below - do not '
-        'just default to the first idea that comes to mind. Keep the concept concrete, lively, and '
-        'instantly legible: ordinary recognizable objects and human stakes, zero abstract mood prose. '
-        'Then respond with <answer> and a single JSON object with exactly these keys: title, pitch, '
-        'moment, mechanics (array of 3-5 short phrases), image_prompt. End with </answer>.')
+INSPIRED = ('The subject is a starting point, not a brief. A game can borrow one thing from it (how it '
+            'moves, works, is made, looks, sounds or behaves, where it is found, what it is up against) '
+            'and does not have to be a faithful simulation of it, or even star it.')
 
-_IDEA_PROPS = {
-    'title': {'type': 'string'}, 'pitch': {'type': 'string'}, 'moment': {'type': 'string'},
-    'mechanics': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 3, 'maxItems': 5},
-    'image_prompt': {'type': 'string'},
-}
+PRINCIPLES = (
+    'How to design them:\n'
+    '- Each must be a real {genre} game: a clear goal, something that can go wrong, and a score, a win or '
+    'a loss. Not a toy or a relaxing simulation.\n'
+    '- Most of each game should be familiar: build on a kind of play people already know, so they get it at '
+    'a glance. For example: {forms}, or any other familiar kind that suits. Use several different kinds '
+    'across the list. Name the kind in plays_like in plain lowercase words, never a game title.\n'
+    '- A smaller part should be fresh, and it should come from something true and specific about the '
+    'subject.\n'
+    '- Keep each one simple: one core action, one or two inputs (arrow keys, mouse or spacebar), rules that '
+    'fit in two sentences. No resource meters, upgrade trees, multiple modes or stacked systems.\n'
+    '- Do not copy a well-known game, and never feature a real, named person.')
 
 
-def _idea_schema(messages):
-    """JSON schema for a schema-constrained local model. Prompts that use the SSOT random-string
-    trick get a leading random_string field, since a constrained answer can't hold the tags."""
-    props = dict(_IDEA_PROPS)
-    if SSOT in messages[0]['content']:
-        props = {'random_string': {'type': 'string', 'maxLength': 80}, **props}
+def _concepts_schema(ssot):
+    concept = {'type': 'object', 'properties': {
+        'title': {'type': 'string'}, 'plays_like': {'type': 'string'}, 'idea': {'type': 'string'}},
+        'required': ['title', 'plays_like', 'idea']}
+    props = {'concepts': {'type': 'array', 'items': concept, 'minItems': N_CONCEPTS, 'maxItems': N_CONCEPTS}}
+    if ssot:
+        props = {'random_string': {'type': 'string', 'maxLength': 60}, **props}
     return {'type': 'object', 'properties': props, 'required': list(props)}
 
 
-BRIEF = ('Design a tiny, self-contained browser game: {genre} in genre, {style} in visual style.\n'
-         'Follow the "Just Outside the Box" (90% familiar + 10% bold twist) principle:\n'
-         '- 90% FAMILIAR CORE: Build on a classic, immediately legible arcade/puzzle/strategy loop '
-         'someone understands silently in 5 seconds of watching, controlled with 1-2 simple inputs '
-         '(arrow keys, mouse/click, or spacebar) with crisp visual feedback.\n'
-         '- 10% ONE BOLD TWIST: Add EXACTLY ONE memorable twist that creates real human feeling '
-         '(greed, panic, bluffing, slapstick chaos, risk-reward tension, or cheeky rule-breaking).\n'
-         '- ANTI-HOMEWORK BAN: NEVER invent overwrought LLM math/physics-homework mechanics '
-         '(banned: stability vectors, graph diffusion variance, resonance codes, entropy meters, '
-         'hidden inverse grids, conserved speed multipliers, abstract mood/memory metaphors).\n'
-         '- Write in plain, punchy language a ten-year-old gets on first read. Include a vivid '
-         '1-sentence `moment`: a specific funny or tense story a player would tell a friend after '
-         'playing (this proves the game actually feels fun, not like a spreadsheet).')
+CARD_SCHEMA = {'type': 'object', 'properties': {
+    'title': {'type': 'string'}, 'plays_like': {'type': 'string'}, 'pitch': {'type': 'string'},
+    'mechanics': {'type': 'array', 'items': {'type': 'string'}, 'minItems': 2, 'maxItems': 4},
+    'image_prompt': {'type': 'string'}},
+    'required': ['title', 'plays_like', 'pitch', 'mechanics', 'image_prompt']}
 
 
-def _schema_note(style):
-    # image_prompt is sent to the image model standalone, with no other context - if the style
-    # isn't spelled out inside the sentence itself, the image model has no way to know it.
-    return (f'JSON keys required: title (short punchy name), pitch (2 crisp sentences: the 90% '
-            f'familiar setup + the single 10% twist), moment (1 vivid funny/tense player anecdote), '
-            f'mechanics (array of 3-5 short plain phrases), image_prompt. '
-            f'image_prompt must explicitly state the visual style in plain words as "{style}" near '
-            f'the start of the sentence (e.g. "A {style} scene of ...") so it renders correctly with '
-            'no other context (no text/logos/UI in the image, just a lively concrete scene).')
+def _principles(genre, rng):
+    return PRINCIPLES.format(genre=genre, forms=', '.join(rng.sample(FORMS, k=FORMS_PER_BRAINSTORM)))
 
 
-def _avoid_note(archive):
-    if not archive:
-        return ''
-    recent = archive[-24:]
-    titles = '; '.join(f'"{a["title"]}" ({a["pitch"][:100]})' for a in recent)
-    return f'\n\nAlready explored this session - invent something distinct from all of these: {titles}'
+LIST_FIELDS = (f'Answer with JSON: concepts, a list of {N_CONCEPTS}, each with title (short and catchy), plays_like '
+               '(one familiar kind of game in two to five lowercase words) and idea (one sentence of at most 25 '
+               'words: what you do, and what makes it tricky). Make the ten genuinely different from each other.')
 
 
-def _history_note(selection_history):
-    if not selection_history:
-        return ''
-    chain = ' → '.join(h['title'] for h in selection_history[-6:])
-    return f'\n\nAcross this session the user has been steering toward: {chain}. Keep that throughline in mind.'
+def _subject_block(title, label='Subject'):
+    s = subjects.load_pool().get(title) or {'title': title, 'text': ''}
+    return f'{label}: {s["title"]} (from Wikipedia)\n{s["text"]}'
 
 
-def _rejection_note(rejection):
-    if not rejection:
-        return ''
-    band = rejection.get('shell_band', '')
-    steer = ''
-    if band == 'inside_box':
-        steer = ' Your twist was too close to an existing Steam game — keep the familiar core, but make the 10% twist noticeably bolder and more unmistakable.'
-    elif band == 'outer_space':
-        steer = ' Your concept drifted too abstract/alien — anchor it firmly in a familiar, instantly recognizable arcade loop and concrete setting.'
-    return (f'\n\nYour previous attempt - "{rejection["title"]}": {rejection["pitch"]} - was rejected: '
-            f'{rejection["reason"]}{steer} Try a sharper, simpler, more immediately fun angle.')
+def _context(archive, history):
+    out = ''
+    if history:
+        out += '\n\nAcross this session the player has been choosing: ' + ' → '.join(h['title'] for h in history[-6:]) + '.'
+    if archive:
+        out += '\n\nAlready made this session, so do something different from: ' + '; '.join(f'"{a["title"]}"' for a in archive[-18:]) + '.'
+    return out
 
 
-def _neighbors_of(seed, pool, k=10):
-    """~k real games close to `seed`, picked by weighted-random sampling (not the strict top k) so
-    repeated calls don't keep grounding on the identical handful of games."""
-    return embeddings.weighted_sample(pool, f"{seed['name']}: {seed['description']}",
-                                       k=k, exclude_appids={seed['appid']})
+def _parent_text(parent):
+    return f'"{parent["title"]}": {parent["pitch"]} How it plays: {"; ".join(parent.get("mechanics") or [])}'
 
 
-def _founding_prompt(genre, style, seed, neighbors, theme, hook, archive, selection_history, rejection):
-    neighbor_lines = '\n'.join(f'- "{row["name"]}": {row["description"][:180]}' for row, _sim in neighbors)
-    return [
-        dict(role='system', content='You are a veteran indie game director (think Lucas Pope, LocalThunk, Valve) designing tiny, instantly-fun browser games using the "90% familiar + 10% one bold twist" rule.'),
-        dict(role='user', content=(
-            f'{BRIEF.format(genre=genre, style=style)}\n\n'
-            f'Tried-and-true Steam seed to draw familiar core feel from - "{seed["name"]}": '
-            f'{seed["description"][:280]}\n\n'
-            f'Here are {len(neighbors)} closely related real Steam games that define "the box" of '
-            f'expected clichés here (do NOT clone or lightly reskin any of these):\n{neighbor_lines}\n\n'
-            f'Your concrete creative assignment for this slot:\n'
-            f'- Everyday setting (90% instant visual grasp): {theme}\n'
-            f'- Human tension twist lens (your single 10% twist): {hook}\n\n'
-            'Keep the simple, proven fun of this genre, step JUST OUTSIDE the 10-game box above with '
-            'ONE bold twist inspired by that tension lens, and set it cleanly in that everyday world.\n\n'
-            f'{_schema_note(style)}' + _history_note(selection_history) + _avoid_note(archive) +
-            _rejection_note(rejection))),
-    ]
+def _founding_messages(genre, style, subject, rng, archive, history):
+    return [dict(role='system', content=SYSTEM),
+            dict(role='user', content=(
+                f'Brainstorm small browser games. Genre: {genre}. Visual style: {style}.\n\n'
+                f'{_subject_block(subject)}\n\n{INSPIRED}\n\n{_principles(genre, rng)}\n\n{LIST_FIELDS}' +
+                _context(archive, history)))]
 
 
-def _mutation_prompt(genre, style, parent, spread, theme, hook, verb, archive, selection_history, rejection):
-    if spread == 'close':
-        instruction = (
-            'CLOSE TWIST SWAP (Uzzi 90/10 refinement): Keep the parent concept\'s familiar 90% core '
-            'loop and recognizable feel intact, and swap ONLY its 10% bold twist so it feels fresh '
-            f'and sharper. Drive the new single twist with this human tension lens: {hook}.'
-        )
-    else:
-        instruction = (
-            'BOLD REMIX (Uzzi transplant): Keep the single signature 10% twist or emotional hook '
-            'that made the parent fun, and transplant it into a brand-new concrete world and classic '
-            f'arcade shape:\n- New everyday setting: {theme}\n- Familiar core verb: {verb}\n'
-            f'- Extra tension flavor: {hook}'
-        )
-    parent_moment = f' Player moment: {parent["moment"]}' if parent.get('moment') else ''
-    return [
-        dict(role='system', content='You are a veteran indie game director designing tiny, instantly-fun browser games. ' + SSOT),
-        dict(role='user', content=(
-            f'{BRIEF.format(genre=genre, style=style)}\n\n{instruction}\n\n'
-            f'Parent concept - "{parent["title"]}": {parent["pitch"]}{parent_moment} '
-            f'Mechanics: {", ".join(parent["mechanics"])}\n\n{_schema_note(style)}' +
-            _history_note(selection_history) + _avoid_note(archive) + _rejection_note(rejection))),
-    ]
+VARIATION_AXES = ('Spread the ten across three kinds of change: a different main action (what the player '
+                  'physically does), a different goal and danger (what you are after and what stops you), and '
+                  'a different role or point of view (play as another part of the subject).')
 
 
-def _parse_answer(text):
-    """Accept a complete JSON object despite missing XML tags or Markdown fences; never invent
-    missing fields. Mirrors game-breeder/core.py's parse_idea()."""
-    keys = ('title', 'pitch', 'moment', 'mechanics', 'image_prompt')
-    answers = re.findall(r'<answer>\s*(.*?)(?:</answer>|$)', text, re.S)
-    candidates = answers or [text]
+def _variation_messages(genre, style, parent, subject, rng, archive, history):
+    return [dict(role='system', content=SYSTEM + ' ' + SSOT),
+            dict(role='user', content=(
+                f'Here is a small browser game a player liked. Genre: {genre}. Visual style: {style}.\n'
+                f'{_parent_text(parent)}\n\n{_subject_block(subject)}\n\n'
+                f'Brainstorm variations on it, drawing on the same subject. {VARIATION_AXES} Keep whatever made '
+                f'the original appealing otherwise. {INSPIRED}\n\n{_principles(genre, rng)}\n\n{LIST_FIELDS}' +
+                _context(archive, history)))]
+
+
+def _walk_messages(genre, style, parent, trail, rng, archive, history):
+    return [dict(role='system', content=SYSTEM),
+            dict(role='user', content=(
+                f'Here is a small browser game a player liked. Genre: {genre}. Visual style: {style}.\n'
+                f'{_parent_text(parent)}\n\n'
+                f'Wandering from its subject through related Wikipedia articles ({" → ".join(trail)}) led to '
+                f'a new subject.\n\n{_subject_block(trail[-1], "New subject")}\n\n'
+                'Brainstorm new games inspired by the new subject. Carry over whatever made the first game '
+                f'appealing where it fits. {INSPIRED}\n\n{_principles(genre, rng)}\n\n{LIST_FIELDS}' +
+                _context(archive, history)))]
+
+
+def _card_messages(genre, style, subject, concept):
+    return [dict(role='system', content=SYSTEM),
+            dict(role='user', content=(
+                f'Write up this small {genre} browser game for a card that players browse. Visual style: {style}.\n\n'
+                f'"{concept["title"]}" ({concept["plays_like"]}): {concept["idea"]}\n\n'
+                f'It was inspired by this subject; use true details from it where they help.\n{_subject_block(subject)}\n\n'
+                'Keep the game as it is: simple, one core action, no added systems. Answer with JSON:\n'
+                '- title: keep it or sharpen it;\n'
+                '- plays_like: one familiar kind of game in two to five plain lowercase words, never a game title;\n'
+                '- pitch: two or three plain sentences on what you do and what makes it tricky. Open on the '
+                'action or the situation, not on "You are" or "You play". Do not call it fun, satisfying, '
+                'relaxing or calm; show it. No "twist" or "hook" labels, no quotes;\n'
+                '- mechanics: 2 to 4 short phrases, each under 15 words;\n'
+                f'- image_prompt: sent to an image model on its own, so it must begin with the style in plain '
+                f'words ("A {style} scene of ...") and describe one lively scene from the game: no text, logos '
+                'or interface.'))]
+
+
+def _json(text, key):
     decoder = json.JSONDecoder()
-    errors = []
-    for candidate in reversed(candidates):
-        for match in re.finditer(r'\{', candidate):
-            try:
-                result, _ = decoder.raw_decode(candidate[match.start():])
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(result, dict) or not any(k in result for k in keys):
-                continue
-            if not isinstance(result.get('title'), str) or not result['title'].strip():
-                errors.append('Missing or empty title'); continue
-            if not isinstance(result.get('pitch'), str) or not result['pitch'].strip():
-                errors.append('Missing or empty pitch'); continue
-            return result
-    raise ValueError(errors[-1] if errors else 'No complete game-idea JSON object in the response.')
-
-
-def _normalize_idea(result):
-    moment = result.get('moment')
-    return dict(
-        title=str(result.get('title', 'Untitled'))[:80],
-        pitch=str(result.get('pitch', ''))[:400],
-        moment=str(moment).strip()[:280] if isinstance(moment, str) and moment.strip() else '',
-        mechanics=[str(m)[:80] for m in (result.get('mechanics') or [])][:5],
-        image_prompt=str(result.get('image_prompt', ''))[:400],
-    )
-
-
-def _score_safe(idea, pool):
-    # If the novelty check is unavailable (no API key, transient hiccup, etc.) degrade to
-    # accepting the first attempt outright rather than blocking idea generation on it.
-    try:
-        return novelty.score(idea, pool)
-    except Exception as exc:  # noqa: BLE001
-        return dict(
-            novelty_score=None, fun_score=None, feasible=True,
-            shell_band='unknown', top1_sim=None,
-            reason=f'novelty check unavailable: {exc}', neighbors=[],
-        )
-
-
-def _clears_bar(judged):
-    if not judged['feasible']:
-        return False
-    nov_ok = judged['novelty_score'] is None or judged['novelty_score'] >= NOVELTY_THRESHOLD
-    fun_ok = judged.get('fun_score') is None or judged['fun_score'] >= FUN_THRESHOLD
-    return nov_ok and fun_ok
-
-
-def _refine(build_messages, pool):
-    """Runs up to MAX_ATTEMPTS generate+score passes, feeding back why the previous attempt missed
-    the Just-Outside-the-Box bar (too close to Steam, too homework-y, or not feasible). Returns
-    (idea, judged): the first attempt to clear all bars, or else the highest `novelty.maya_rank()`
-    attempt seen so a slot never blocks the round."""
-    attempts = []
-    rejection = None
-    parse_error = None
-    for _ in range(MAX_ATTEMPTS):
-        messages = build_messages(rejection)
-        text = chat_text(messages, max_tokens=2500, schema=_idea_schema(messages))
+    for match in re.finditer(r'\{', text):
         try:
-            idea = _normalize_idea(_parse_answer(text))
-        except ValueError as exc:
-            # A malformed answer (more likely from a small local model) costs one attempt, not the slot.
-            parse_error = exc
+            result, _ = decoder.raw_decode(text[match.start():])
+        except json.JSONDecodeError:
             continue
-        judged = _score_safe(idea, pool)
-        idea['novelty_score'] = judged['novelty_score']
-        idea['fun_score'] = judged.get('fun_score')
-        idea['novelty_reason'] = judged['reason']
-        attempts.append((idea, judged))
-        if _clears_bar(judged):
-            return idea, judged
-        rejection = dict(
-            title=idea['title'], pitch=idea['pitch'],
-            reason=judged['reason'], shell_band=judged.get('shell_band', ''),
-        )
-    if not attempts:
-        raise parse_error
-    return max(attempts, key=lambda pair: novelty.maya_rank(pair[1]))
+        if isinstance(result, dict) and result.get(key):
+            return result
+    raise ValueError(f'No JSON object with {key} in the response.')
 
 
-def founding_round(genre, style, pool, archive, selection_history, on_ready):
-    """6 independently seeded-and-refined concepts, each grounded in its own real Steam game plus
-    ~10 related neighbors, and paired with a unique everyday setting + emotional twist lens sampled
-    without replacement so all 6 slots diverge in human flavor."""
-    seeds = embeddings.weighted_sample(pool, f'{genre} game, {style} visual style', k=6)
+def _brainstorm(messages, ssot=False):
+    text = chat_text(messages, max_tokens=2000, schema=_concepts_schema(ssot))
+    concepts = [dict(title=str(c.get('title') or '').strip()[:80], plays_like=str(c.get('plays_like') or '').strip()[:80],
+                     idea=str(c.get('idea') or '').strip()[:400])
+                for c in _json(text, 'concepts')['concepts'] if isinstance(c, dict)]
+    concepts = [c for c in concepts if c['title'] and c['idea']]
+    if not concepts:
+        raise ValueError('The brainstorm returned no usable concepts.')
+    return concepts
+
+
+def _choose(concepts, n=1, note=''):
+    try:
+        return judge.pick(concepts, n=n, note=note)
+    except Exception as exc:  # noqa: BLE001 - picker unavailable: take the brainstorm's own order
+        print(f'picker failed, using brainstorm order: {exc}', file=sys.stderr, flush=True)
+        return [(i, '') for i in range(min(n, len(concepts)))]
+
+
+# A game title in plays_like
+# ("Sokoban-style pusher", "runner like Temple Run"): a capitalised word after the first, apart from
+# 2D/3D, or a capitalised first word followed by -style / -like / clone.
+_TITLE_IN_KIND = re.compile(r'(?<!^)\b(?!(?:2D|3D)\b)[A-Z][A-Za-z]+|^[A-Z][\w ]*?[- ](?:style|like|clone)\b')
+
+
+def _write_up(genre, style, subject, concept):
+    card = _json(chat_text(_card_messages(genre, style, subject, concept), max_tokens=1200, schema=CARD_SCHEMA), 'pitch')
+    plays_like = re.split(r'[,;/]', str(card.get('plays_like') or concept['plays_like']))[0].strip()[:80]
+    if _TITLE_IN_KIND.search(plays_like):
+        plays_like = concept['plays_like'] if not _TITLE_IN_KIND.search(concept['plays_like']) else ''
+    return dict(title=str(card.get('title') or concept['title']).strip()[:80], plays_like=plays_like,
+                pitch=str(card['pitch']).strip()[:600],
+                mechanics=[str(m)[:160] for m in (card.get('mechanics') or [])][:4],
+                image_prompt=str(card.get('image_prompt') or '')[:400])
+
+
+def _inspiration(kind, trail, concept, why, parent=None):
+    insp = dict(kind=kind, trail=trail, subject=trail[-1], subject_url=subjects.wiki_url(trail[-1]),
+                concept=concept['idea'], reason=why)
+    if parent:
+        insp.update(title=parent['title'], pitch=parent['pitch'])
+    return insp
+
+
+def _keep(idea, concepts, picked):
+    if KEEP_CANDIDATES:
+        idea['inspiration'].update(candidates=concepts, picked=picked)
+    return idea
+
+
+def _single(genre, style, kind, trail, messages, parent=None, ssot=False):
+    concepts = _brainstorm(messages, ssot=ssot)
+    (i, why), = _choose(concepts)
+    idea = _write_up(genre, style, trail[-1], concepts[i])
+    idea['inspiration'] = _inspiration(kind, trail, concepts[i], why, parent)
+    return _keep(idea, concepts, [i])
+
+
+def founding_round(genre, style, archive, selection_history, on_ready, n=6):
+    pool = subjects.load_pool()
     rng = random.Random()
-    slot_themes = rng.sample(THEMES, k=len(seeds))
-    slot_hooks = rng.sample(EMOTIONAL_HOOKS, k=len(seeds))
+    used = {a.get('subject') for a in archive if a.get('subject')}
+    starts = pool.start_points(genre, n=n, rng=rng, exclude=used)
 
-    def make_job(seed, theme, hook):
-        def job():
-            neighbors = _neighbors_of(seed, pool)
-
-            def build_messages(rejection):
-                return _founding_prompt(genre, style, seed, neighbors, theme, hook, archive, selection_history, rejection)
-            idea, judged = _refine(build_messages, pool)
-            idea['inspiration'] = dict(
-                kind='novelty',
-                score=judged['novelty_score'],
-                fun_score=judged.get('fun_score'),
-                shell_band=judged.get('shell_band'),
-                reason=judged.get('reason'),
-                neighbors=judged['neighbors'],
-            )
-            return idea
-        return job
-
-    jobs = [make_job(seed, theme, hook) for (seed, _sim), theme, hook in zip(seeds, slot_themes, slot_hooks)]
-    _run_concurrent(jobs, on_ready)
+    def make_group(slot, subject):
+        def group(emit):
+            msgs = _founding_messages(genre, style, subject, random.Random(rng.random()), archive, selection_history)
+            emit(slot, lambda: _single(genre, style, 'subject', [subject], msgs))
+        return group
+    _run_groups([make_group(slot, s) for slot, s in enumerate(starts)], on_ready)
 
 
-def mutation_round(genre, style, parent, pool, archive, selection_history, on_ready):
-    """6 Uzzi-recombination variations on `parent`: 3 close twist-swaps (keep 90% core, swap 10%
-    twist) + 3 bold transplants (keep 10% signature twist, move into fresh setting + classic verb)."""
+def mutation_round(genre, style, parent, archive, selection_history, on_ready):
+    pool = subjects.load_pool()
+    trail = list(parent.get('trail') or [])
     rng = random.Random()
-    spreads = ['close', 'close', 'close', 'remix', 'remix', 'remix']
-    slot_themes = rng.sample(THEMES, k=len(spreads))
-    slot_hooks = rng.sample(EMOTIONAL_HOOKS, k=len(spreads))
-    slot_verbs = rng.sample(VERBS, k=len(spreads))
+    used = {a.get('subject') for a in archive if a.get('subject')}
+    if not trail or pool.get(trail[-1]) is None:
+        # a parent from before Wikipedia subjects: start a fresh trail near the genre
+        trail = pool.start_points(genre, n=1, rng=rng, exclude=used)
 
-    def make_job(spread, theme, hook, verb):
-        def job():
-            def build_messages(rejection):
-                return _mutation_prompt(genre, style, parent, spread, theme, hook, verb, archive, selection_history, rejection)
-            idea, judged = _refine(build_messages, pool)
-            idea['inspiration'] = dict(
-                kind='mutation',
-                title=parent['title'],
-                pitch=parent['pitch'],
-                score=judged['novelty_score'],
-                fun_score=judged.get('fun_score'),
-            )
-            return idea
-        return job
+    def variations(emit):
+        msgs = _variation_messages(genre, style, parent, trail[-1], random.Random(rng.random()), archive, selection_history)
+        try:
+            concepts = _brainstorm(msgs, ssot=True)
+            chosen = _choose(concepts, n=3, note='They are variations on one game, so pick three that differ '
+                             'in what the player does, not just in theme.')
+        except Exception as exc:  # noqa: BLE001
+            for slot in range(3):
+                emit(slot, None, exc)
+            return
 
-    jobs = [make_job(sp, th, hk, vb) for sp, th, hk, vb in zip(spreads, slot_themes, slot_hooks, slot_verbs)]
-    _run_concurrent(jobs, on_ready)
+        def one(i, why):
+            idea = _write_up(genre, style, trail[-1], concepts[i])
+            idea['inspiration'] = _inspiration('variation', trail[-8:], concepts[i], why, parent)
+            return _keep(idea, concepts, [c for c, _ in chosen])
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futures = {ex.submit(one, i, why): slot for slot, (i, why) in enumerate(chosen)}
+            for f in as_completed(futures):
+                emit(futures[f], f.result)
+
+    groups = [variations]
+    taken = set(used)
+    for slot, hops in zip((3, 4, 5), (1, 1, 3)):
+        walked = pool.step(trail, hops=hops, rng=rng, avoid=taken)
+        taken.add(walked[-1])
+
+        def walk(emit, slot=slot, walked=walked):
+            msgs = _walk_messages(genre, style, parent, walked, random.Random(rng.random()), archive, selection_history)
+            emit(slot, lambda: _single(genre, style, 'walk', walked[-8:], msgs, parent))
+        groups.append(walk)
+    _run_groups(groups, on_ready)
 
 
-def _run_concurrent(job_fns, on_ready):
-    with ThreadPoolExecutor(max_workers=len(job_fns)) as pool_exec:
-        futures = {pool_exec.submit(fn): slot for slot, fn in enumerate(job_fns)}
-        for future in as_completed(futures):
-            slot = futures[future]
-            try:
-                on_ready(slot, future.result(), None)
-            except Exception as exc:  # noqa: BLE001 - surface any LLM/parsing/scoring failure per-slot
-                on_ready(slot, None, str(exc))
+def _run_groups(groups, on_ready):
+    """Each group fills one or more slots through emit(slot, fn) (fn makes the idea) or emit(slot, None, exc)."""
+    def emit(slot, fn, exc=None):
+        if fn is None:
+            on_ready(slot, None, str(exc))
+            return
+        try:
+            idea = fn()
+        except Exception as e:  # noqa: BLE001 - surface any LLM/parsing failure per-slot
+            on_ready(slot, None, str(e))
+            return
+        on_ready(slot, idea, None)
+
+    with ThreadPoolExecutor(max_workers=len(groups)) as ex:
+        for f in [ex.submit(g, emit) for g in groups]:
+            f.result()

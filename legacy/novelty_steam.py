@@ -9,7 +9,7 @@ core loop + ~10% one bold, unmistakable twist that separates it from its 5 neare
 import math
 
 from llm import generate_json as chat
-import embeddings
+from legacy import embeddings
 
 # Top-1 cosine similarity to the ~5k Steam catalog, per embedding model.
 # text-embedding-3-small: direct reskins cluster >= 0.72, recognizable-but-fresh concepts sit in

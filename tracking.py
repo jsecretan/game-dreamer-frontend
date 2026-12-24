@@ -89,7 +89,7 @@ class Tracker:
     def record_idea(self, sid, round_number, slot, genre, style, idea, created_at=None):
         insp = idea.get('inspiration') or {}
         score = sum(v for v in (insp.get('score'), insp.get('fun_score')) if v is not None) or None
-        body = {k: idea.get(k) for k in ('title', 'pitch', 'moment', 'mechanics', 'image_prompt')}
+        body = {k: idea.get(k) for k in ('title', 'plays_like', 'pitch', 'moment', 'mechanics', 'image_prompt')}
         body['inspiration'] = {k: v for k, v in insp.items() if k != 'neighbors'}
         with self.connect() as db:
             db.execute('INSERT OR IGNORE INTO ideas (id, session_id, round, slot, created_at, genre, style, title, body, score) '

@@ -26,7 +26,7 @@ from io import BytesIO
 import ideas
 import llm
 from s3_assets import S3AssetStore
-from steam_data import load_pool
+import subjects
 from tracking import CLIENT_EVENTS, Tracker
 
 ROOT = Path(__file__).resolve().parent
@@ -49,7 +49,7 @@ def uid():
 
 
 def new_card(slot):
-    return dict(slot=slot, status='pending', title=None, pitch=None, moment=None, mechanics=[],
+    return dict(slot=slot, status='pending', title=None, plays_like=None, pitch=None, moment=None, mechanics=[],
                 image_prompt=None, source=None, error=None, inspiration=None,
                 image_status='pending', image_url=None, image_path=None, image_error=None)
 
@@ -85,12 +85,15 @@ def build_agent_prompt(card, genre, style, public_image_url=None, target='demo')
     if public_image_url:
         art_lines.append('- Match the mood, color palette, and visual style of that key art in your procedural art/UI (it is a mood & style reference, not a literal UI mockup).')
     art_block = ('\nVisual & Art Reference:\n' + '\n'.join(art_lines) + '\n') if art_lines else ''
+    insp = card.get('inspiration') or {}
+    subject_block = (f'\nSubject: {insp["subject"]} ({insp["subject_url"]}). Draw details from how the real thing '
+                     'works and looks.\n') if insp.get('subject') and insp.get('subject_url') else ''
 
     if target == 'agent':
         scope_block = (
             'Build Instructions (Coding Agent / Local Project):\n'
             '- Create a clean, playable browser game project (plain HTML/CSS/JS or minimal setup with zero broken external dependencies) that opens and plays immediately.\n'
-            '- Center the entire experience on the single 10% twist above so a player grasps it within 5 seconds without reading a tutorial.\n'
+            '- Center the experience on the core idea above so a player grasps it within 5 seconds without reading a tutorial; keep the rules simple.\n'
             '- Include crisp procedural art matching the visual reference, responsive controls, juicy visual/audio feedback (Web Audio synth is great), escalating tension, a clear score or win/lose state, and instant one-key restart.\n'
             '- Verify there are no console or syntax errors before finishing.'
         )
@@ -98,7 +101,7 @@ def build_agent_prompt(card, genre, style, public_image_url=None, target='demo')
         scope_block = (
             'Build Instructions (Single-File Playable Browser Demo):\n'
             '- Build ONE complete, self-contained HTML file (inline <style> and <script>, no external files, no CDN dependencies, no build step) that runs immediately when opened in a browser or preview canvas.\n'
-            '- Focus on ONE screen and the single core twist above so someone understands it in 5 seconds of playing — no bloated menus, lore walls, or multi-level filler.\n'
+            '- Focus on ONE screen and the core idea above so someone understands it in 5 seconds of playing — no bloated menus, lore walls, or multi-level filler.\n'
             '- Use crisp procedural 2D canvas/SVG/CSS art matching the visual reference, simple 1-2 input controls, clear on-screen objective, juicy feedback, score or win/lose state, and instant restart.'
         )
 
@@ -110,8 +113,9 @@ def build_agent_prompt(card, genre, style, public_image_url=None, target='demo')
         f'Title: {title}\n'
         f'Genre: {genre}\n'
         f'Visual Style: {style}\n'
+        + (f'Plays like: {card["plays_like"]}\n' if card.get('plays_like') else '') +
         f'Pitch: {pitch}\n'
-        f'{moment_block}\n'
+        f'{moment_block}{subject_block}\n'
         f'Core Mechanics:\n{mech_lines}\n'
         f'{art_block}\n'
         f'{scope_block}'
@@ -132,7 +136,7 @@ class App:
         self.round_worker = ThreadPoolExecutor(max_workers=1)
         # two in flight: the worker encodes the next prompt on the CPU while the current image is on the GPU
         self.image_dispatch = ThreadPoolExecutor(max_workers=2)
-        self.pool = load_pool()
+        threading.Thread(target=subjects.load_pool, daemon=True).start()  # warm the subject pool
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
             for sid, body in db.execute('SELECT id, body FROM sessions').fetchall():
@@ -212,7 +216,8 @@ class App:
     def branch(self, iid, meta=None):
         """Start a new session from someone's showcased idea: its first round mutates that idea."""
         idea = self.tracker.get_idea(iid)
-        parent = dict(title=idea['title'], pitch=idea['pitch'], moment=idea.get('moment'), mechanics=idea.get('mechanics') or [])
+        parent = dict(title=idea['title'], pitch=idea['pitch'], mechanics=idea.get('mechanics') or [],
+                      trail=(idea.get('inspiration') or {}).get('trail'))
         s = dict(id=uid(), genre=idea['genre'], style=idea['style'], status='working', error=None,
                  progress=f'Branching "{idea["title"]}"…', round_number=0,
                  cards=[new_card(i) for i in range(6)], parent=parent,
@@ -245,7 +250,8 @@ class App:
             card = next((c for c in s['cards'] if c['slot'] == slot and c['status'] == 'text-ready'), None)
             if not card:
                 raise ValueError('That idea is not ready yet.')
-            parent = dict(title=card['title'], pitch=card['pitch'], moment=card.get('moment'), mechanics=card['mechanics'])
+            parent = dict(title=card['title'], pitch=card['pitch'], mechanics=card['mechanics'],
+                          trail=(card.get('inspiration') or {}).get('trail'))
             s['selection_history'].append(dict(title=parent['title'], pitch=parent['pitch']))
             s['selection_history'] = s['selection_history'][-12:]
             s.update(status='working', error=None, progress=f'Mutating "{card["title"]}"…',
@@ -265,7 +271,7 @@ class App:
             def on_ready(slot, idea, err):
                 self._card_ready(sid, slot, idea, err, source='seed')
 
-            ideas.founding_round(genre, style, self.pool, archive, history, on_ready)
+            ideas.founding_round(genre, style, archive, history, on_ready)
             self._finish_round(sid)
         except Exception as exc:
             traceback.print_exc()
@@ -280,7 +286,7 @@ class App:
             def on_ready(slot, idea, err):
                 self._card_ready(sid, slot, idea, err, source='mutation')
 
-            ideas.mutation_round(genre, style, parent, self.pool, archive, history, on_ready)
+            ideas.mutation_round(genre, style, parent, archive, history, on_ready)
             self._finish_round(sid)
         except Exception as exc:
             traceback.print_exc()
@@ -294,7 +300,8 @@ class App:
                 card.update(status='error', error=err[:400])
             else:
                 card.update(status='text-ready', source=source, image_status='pending' if self.image_port else 'disabled', **idea)
-                s['archive'].append(dict(title=idea['title'], pitch=idea['pitch']))
+                s['archive'].append(dict(title=idea['title'], pitch=idea['pitch'],
+                                         subject=(idea.get('inspiration') or {}).get('subject')))
                 s['archive'] = s['archive'][-24:]
             ready = sum(1 for c in s['cards'] if c['status'] != 'pending')
             s['progress'] = f'{ready} of 6 ideas ready…'

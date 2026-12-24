@@ -1,16 +1,30 @@
 # Game Dreamer Frontend
 
-A lightweight, Picbreeder-inspired game-ideation frontend that breeds **"Just Outside the Box" (90% familiar fun + 10% one bold twist)** game concepts grounded in real Steam games, generates **FLUX.2-klein** key art, stores images in **S3 + CloudFront**, and hands the winning concept straight off to **ChatGPT**, **Claude**, or **any coding agent** via a ready-to-paste prompt + public CloudFront image URL — with **no server-side build execution**.
+A lightweight, Picbreeder-inspired game-ideation frontend that breeds small, mostly familiar browser-game
+concepts inspired by real-world subjects from Wikipedia, generates **FLUX.3 klein** key art, stores images in
+**S3 + CloudFront**, and hands the winning concept straight off to **ChatGPT**, **Claude**, or **any coding
+agent** via a ready-to-paste prompt + public CloudFront image URL — with **no server-side build execution**.
 
 ## What It Does
 
-1. **Brief & Founding Round**: Pick a genre and visual style. Six slots independently sample distinct real Steam games + their 10 nearest Steam neighbors ("the box"), paired with 6 unique concrete everyday settings and human-tension twist engines (push-your-luck greed, slapstick recoil, sly bluffing, weaponized mistakes, etc.).
-2. **Just-Outside-the-Box Gate**: Every concept is embedded against the ~5k Steam catalog and scored for sweet-spot novelty (not a reskin, not alien math homework), 5-second human fun, and single-mechanic browser-demo feasibility.
-3. **Art (S3 + CloudFront) & Mutations**: Each card gets FLUX.2-klein key art uploaded directly to S3 (`game-breeder-assets`) and served from CloudFront (`https://...`), keeping image traffic off your tunnel and giving ChatGPT/Claude permanent public HTTPS links. Click **Mutate this ↻** for 3 close twist-swaps (keep 90% core, swap the 10% twist) + 3 bold transplants (keep the 10% twist, move to a fresh world).
+1. **Brief & Founding Round**: Pick a genre and visual style. Six slots each get a different subject (a
+   creature, place, machine, craft or phenomenon) from a pool of 4,700 Wikipedia articles, chosen far apart
+   and nudged toward the genre. The subject is inspiration, not a brief: a game may borrow how it moves,
+   works or looks without simulating it.
+2. **Brainstorm, pick, write up**: Each slot brainstorms ten one-line ideas (mostly a familiar kind of play,
+   plus a smaller fresh part from the subject, kept simple), `judge.py` picks the most interesting one that
+   is not a copy of a famous game, a toy or too complex, and the winner is written up as the card.
+3. **Art (S3 + CloudFront) & Mutations**: Each card gets key art uploaded to S3 (`game-breeder-assets`) and
+   served from CloudFront. **Mutate this ↻** makes three variations on the same subject (one shared
+   brainstorm, three picks that play differently) and three ideas from a walk to related subjects (one,
+   one and three steps away through nearest-neighbour articles).
 4. **Hand Off to Your Agent**: Click **Build Prompt ↗** on any card to get:
    - The **public CloudFront key-art URL** + one-click **Copy URL** and **Open/Download image**.
    - A clean, editable game-building prompt with a toggle between **Single-File Browser Demo** (ideal for ChatGPT Canvas / Claude Artifacts) and **Full Coding Agent Project** (ideal for Claude Code / Cursor / Codex).
    - One-click **Copy Prompt**, **Open in ChatGPT ↗**, and **Open in Claude ↗** buttons (which also copy the prompt to your clipboard as a backup).
+
+The earlier Steam-grounded generator (Steam games + settings + "twist", with an embedding novelty gate) is
+retired but kept in `legacy/`; `server.py` no longer uses it.
 
 ## Deploying on one 16 GB GPU box (current setup: RTX 5060 Ti) behind a Cloudflare Tunnel + S3/CloudFront
 
@@ -20,12 +34,12 @@ units (in `deploy/systemd/`, installed to `~/.config/systemd/user/`, with `login
 | Unit | Port | What |
 |---|---|---|
 | `gd-llm` | 8796 | MiniCPM5-15B-A2.5B Q4_K_M in Unsloth's llama.cpp build, on the GPU except 6 layers' experts (`--n-cpu-moe 6`), `--parallel 6` serves a whole round at once, thinking off, JSON-schema-constrained answers. `gd-llm-inkling.service` is the slower, low-VRAM alternative (Inkling 2 Mini, experts in RAM) |
-| `gd-embed` | 8797 | Qwen3-Embedding-0.6B (Q8_0) on CPU, `--pooling last`, for the Steam novelty index |
+| `gd-embed` | 8797 | Qwen3-Embedding-0.6B (Q8_0) on CPU; only used by the retired Steam generator in `legacy/` |
 | `gd-image` | 8791 | `image_worker_flux3.py`: FLUX.3 klein, torchao FP8 transformer on GPU, Qwen3-VL text encoder on CPU; starts after `gd-llm` |
 | `gd-frontend` | 8792 | `server.py --images remote`; the tunnel points at `http://localhost:8792` |
 
 VRAM: ~14.3 GB idle with everything loaded; ~15 GB peak with six ideas generating during a 512² render
-(images are fixed at 512², which adds only ~0.3 GB). A founding round shows all six ideas after ~15 s;
+(images are fixed at 512², which adds only ~0.3 GB). A founding round shows its first idea after ~19 s and all six by ~24 s;
 the six images follow in ~23 s (the worker encodes the next prompt on the CPU while the GPU renders the current one). (With Inkling, ideas took ~4-5 min: its experts run from system RAM.)
 
 `.env` (chmod 600, gitignored):
@@ -49,9 +63,14 @@ uploads it to `s3://game-breeder-assets/game-dreamer/images/<session>/<round>-<s
 immutable Cache-Control; the page and the agent hand-off load it straight from CloudFront. The keys need
 `s3:PutObject` on that prefix.
 
-The Steam embedding cache (`data/steam-embeddings-qwen3-embedding-0.6b.npy`) is built on first use (~30 s
-with the embedding server on the GPU, longer on CPU). The novelty thresholds in `novelty.py` are
-calibrated per embedding model.
+### Subject pool
+
+`subjects/data/pool/` (gitignored: `subjects.jsonl`, `vectors.npy`, `neighbors.npy`) is built offline from
+the NeuML `txtai-wikipedia` dataset (articles above the 97th percentile of popularity, with e5-base vectors)
+by the pipeline in `subjects/` — see the docstring of `subjects/build_pool.py`; the LLM sorting runs on a
+bigger machine — and copied to the box. `server.py` loads it at startup, with `intfloat/e5-base` (via
+transformers) to nudge start points toward the genre. To drop a subject for good, add its title to
+`subjects/excluded.txt` and rebuild the pool.
 
 ### Other Run Modes
 - **Local FLUX worker (auto-spawned from `.venv`)**: `python3 server.py --images auto --port 8792`
@@ -62,8 +81,8 @@ calibrated per embedding model.
 
 Everything lives in one SQLite file, `data/app/dreamer.sqlite3`:
 - `sessions`: each session's current round (overwritten every round).
-- `ideas`: every idea ever generated, with its key-art URL. Feeds the home-page showcase (the best-scored
-  idea from each of the five most recent rounds) and the **Branch this** button, which starts a new
+- `ideas`: every idea ever generated, with its key-art URL. Feeds the home-page showcase (the first idea
+  to finish in each of the five most recent rounds) and the **Branch this** button, which starts a new
   session whose first round mutates that idea. To pull an idea off the showcase:
   `UPDATE ideas SET hidden=1 WHERE id='<session>-<round>-<slot>'`.
 - `events`: starts, rerolls, mutations, branches, round and image timings and failures, and page views,
@@ -81,10 +100,12 @@ the link can view the session and continue it.
 ```text
 server.py              http.server app: sessions, rounds, S3/CloudFront or local image hosting, /health, /api/prompt
 s3_assets.py           S3 image uploader (boto3 with automatic aws-cli fallback) -> CloudFront HTTPS URLs
-ideas.py               "Just Outside the Box" 90/10 founding & Uzzi mutation prompts
-novelty.py             Steam-embedding shell + peaked novelty/fun/feasibility gate
-embeddings.py          Local Qwen3-Embedding (or OpenAI) cache over Steam dataset
-steam_data.py          Steam dataset cache loader
+ideas.py               founding and mutation rounds: brainstorm ten, pick, write up
+judge.py               picker: chooses the most interesting of the brainstormed ideas
+subjects.py            Wikipedia subject pool: genre-nudged start points and walks to related subjects
+subjects/              offline pipeline that builds the subject pool
+legacy/                retired Steam-grounded generator (not used by server.py)
+bench/compare_ideas.py runs sample rounds (optionally against the legacy generator) for comparison
 tracking.py            events + ideas tables (usage history, showcase, branching)
 stats.py               command-line usage report
 llm.py                 Local llama-server (MiniCPM5 / Inkling) + optional OpenAI/DeepSeek chat helpers (.env loader)

@@ -14,8 +14,8 @@ import requests
 
 DATASET = 'FronkonGames/steam-games-dataset'
 ROWS_URL = 'https://datasets-server.huggingface.co/rows'
-CACHE = Path(__file__).resolve().parent / 'data' / 'steam-cache.jsonl'
-MANIFEST = Path(__file__).resolve().parent / 'data' / 'steam-manifest.json'
+CACHE = Path(__file__).resolve().parent.parent / 'data' / 'steam-cache.jsonl'
+MANIFEST = Path(__file__).resolve().parent.parent / 'data' / 'steam-manifest.json'
 PAGE = 100
 
 

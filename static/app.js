@@ -66,19 +66,22 @@ function composePrompt(card, genre, style, publicImageUrl, target) {
   if (imagePrompt) artLines.push(`- Visual direction: ${imagePrompt}`);
   if (publicImageUrl) artLines.push('- Match the mood, color palette, and visual style of that key art in your procedural art/UI (mood & style reference, not a literal UI mockup).');
   const artBlock = artLines.length ? `\nVisual & Art Reference:\n${artLines.join('\n')}\n` : '';
+  const insp = card.inspiration || {};
+  const subjectBlock = insp.subject && insp.subject_url
+    ? `\nSubject: ${insp.subject} (${insp.subject_url}). Draw details from how the real thing works and looks.\n` : '';
 
   const scopeBlock = target === 'agent'
     ? [
         'Build Instructions (Coding Agent / Local Project):',
         '- Create a clean, playable browser game project (plain HTML/CSS/JS or minimal setup with zero broken external dependencies) that opens and plays immediately.',
-        '- Center the entire experience on the single 10% twist above so a player grasps it within 5 seconds without reading a tutorial.',
+        '- Center the experience on the core idea above so a player grasps it within 5 seconds without reading a tutorial; keep the rules simple.',
         '- Include crisp procedural art matching the visual reference, responsive controls, juicy visual/audio feedback (Web Audio synth is great), escalating tension, a clear score or win/lose state, and instant one-key restart.',
         '- Verify there are no console or syntax errors before finishing.',
       ].join('\n')
     : [
         'Build Instructions (Single-File Playable Browser Demo):',
         '- Build ONE complete, self-contained HTML file (inline <style> and <script>, no external files, no CDN dependencies, no build step) that runs immediately when opened in a browser or preview canvas.',
-        '- Focus on ONE screen and the single core twist above so someone understands it in 5 seconds of playing — no bloated menus, lore walls, or multi-level filler.',
+        '- Focus on ONE screen and the core idea above so someone understands it in 5 seconds of playing — no bloated menus, lore walls, or multi-level filler.',
         '- Use crisp procedural 2D canvas/SVG/CSS art matching the visual reference, simple 1-2 input controls, clear on-screen objective, juicy feedback, score or win/lose state, and instant restart.',
       ].join('\n');
 
@@ -94,8 +97,10 @@ function composePrompt(card, genre, style, publicImageUrl, target) {
     `Title: ${title}`,
     `Genre: ${genre}`,
     `Visual Style: ${style}`,
+    ...(card.plays_like ? [`Plays like: ${card.plays_like}`] : []),
     `Pitch: ${pitch}`,
     momentBlock,
+    subjectBlock,
     'Core Mechanics:',
     mechLines,
     artBlock,
@@ -168,10 +173,19 @@ function watchSession() {
 
 function inspirationMarkup(insp) {
   if (!insp) return '';
-  if (insp.kind === 'mutation') {
+  if (insp.title && insp.pitch) {
     return `<details class="inspiration"><summary>Mutated from</summary><p><strong>${esc(insp.title)}</strong></p><p>${esc(insp.pitch)}</p></details>`;
   }
   return '';
+}
+
+const wikiUrl = title => `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`;
+
+function subjectMarkup(insp) {
+  if (!insp || !insp.trail || !insp.trail.length) return '';
+  const trail = insp.trail.slice(-4);
+  const links = trail.map((t, i) => `<a href="${esc(wikiUrl(t))}" target="_blank" rel="noopener"${i === trail.length - 1 ? ' class="here"' : ''}>${esc(t)}</a>`);
+  return `<div class="subject" title="Wikipedia subject${trail.length > 1 ? ' and the walk that led to it' : ''}">${links.join('<span>→</span>')}</div>`;
 }
 
 function cardMarkup(card, index) {
@@ -189,6 +203,8 @@ function cardMarkup(card, index) {
     <div class="card-image ${imgClass}">${img}</div>
     <div class="card-body">
       <h3>${esc(card.title)}</h3>
+      ${subjectMarkup(card.inspiration)}
+      ${card.plays_like ? `<div class="plays-like">Plays like ${esc(card.plays_like)}</div>` : ''}
       <p class="pitch">${esc(card.pitch)}</p>
       ${momentHtml}
       ${mechs.length ? `<details class="mechanics"><summary>How it plays · ${mechs.length}</summary><ul>${mechs.map(m => `<li>${esc(m)}</li>`).join('')}</ul></details>` : ''}

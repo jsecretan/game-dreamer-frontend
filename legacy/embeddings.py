@@ -18,7 +18,7 @@ import requests
 
 from llm import environment
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 environment()
 EMBED_BACKEND = os.environ.get('EMBED_BACKEND', 'local')
 EMBED_MODEL = 'text-embedding-3-small' if EMBED_BACKEND == 'openai' else 'qwen3-embedding-0.6b'
