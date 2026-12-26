@@ -5,7 +5,7 @@ that an LLM judged to be concrete, picture-able and uncontroversial: creatures, 
 crafts, foods, phenomena. Each comes with its intro paragraph, its e5-base vector and its nearest
 neighbours, so a walk is just a series of lookups.
 
-- start_points(genre, n): n far-apart subjects, nudged (not dictated) toward the genre.
+- start_points(n): n far-apart subjects from the whole pool.
 - step(trail, hops): walk on from the last subject of a trail, skipping near-duplicates.
 """
 import json
@@ -17,7 +17,6 @@ import numpy as np
 
 POOL_DIR = Path(__file__).resolve().parent / 'subjects' / 'data' / 'pool'
 SKIP_NEAREST = 4      # the closest few neighbours are near-duplicates (a duck -> five kinds of teal)
-GENRE_TEMPERATURE = 0.03  # lower = starting subjects lean harder toward the genre
 
 
 class Pool:
@@ -26,9 +25,6 @@ class Pool:
         self.index = {s['title']: i for i, s in enumerate(self.subjects)}
         self.vectors = np.load(pool_dir / 'vectors.npy').astype(np.float32)
         self.neighbors = np.load(pool_dir / 'neighbors.npy')
-        self._encoder = None
-        self._encoder_lock = threading.Lock()
-        self._genre_cache = {}
 
     def __len__(self):
         return len(self.subjects)
@@ -37,30 +33,10 @@ class Pool:
         i = self.index.get(title)
         return None if i is None else self.subjects[i]
 
-    # ---- genre nudge (e5-base query embedding, same space as the pool vectors) ----
-
-    def _genre_vector(self, genre):
-        key = genre.strip().lower()
-        if key not in self._genre_cache:
-            with self._encoder_lock:
-                if self._encoder is None:
-                    from transformers import AutoModel, AutoTokenizer
-                    self._encoder = (AutoTokenizer.from_pretrained('intfloat/e5-base'),
-                                     AutoModel.from_pretrained('intfloat/e5-base').eval())
-                vec = _e5_encode(self._encoder, f'query: {genre}')
-            self._genre_cache[key] = vec
-        return self._genre_cache[key]
-
-    def start_points(self, genre, n=6, rng=None, exclude=()):
-        """n subjects spread far apart, drawn with a soft lean toward the genre."""
+    def start_points(self, n=6, rng=None, exclude=()):
+        """n subjects spread far apart across the whole pool."""
         rng = rng or random.Random()
-        try:
-            sims = self.vectors @ self._genre_vector(genre)
-            logits = (sims - sims.max()) / GENRE_TEMPERATURE
-            weights = np.exp(logits)
-        except Exception as exc:  # no encoder available: no nudge
-            print(f'genre nudge unavailable: {exc}', flush=True)
-            weights = np.ones(len(self.subjects))
+        weights = np.ones(len(self.subjects))
         for t in exclude:
             if t in self.index:
                 weights[self.index[t]] = 0
@@ -93,18 +69,6 @@ class Pool:
             trail.append(self.subjects[pick]['title'])
             seen.add(trail[-1])
         return trail
-
-
-def _e5_encode(encoder, text):
-    """e5: mean of the last hidden states over real tokens, unit length."""
-    import torch
-    tok, model = encoder
-    batch = tok([text], return_tensors='pt', truncation=True, max_length=64)
-    with torch.no_grad():
-        hidden = model(**batch).last_hidden_state
-    mask = batch['attention_mask'].unsqueeze(-1).float()
-    vec = ((hidden * mask).sum(1) / mask.sum(1))[0].numpy().astype(np.float32)
-    return vec / np.linalg.norm(vec)
 
 
 _pool = None

@@ -23,7 +23,8 @@ SYSTEM = (
     '- one developer could not build it as one small HTML page in an afternoon;\n'
     '- it features a real, named person.\n\n'
     'Among the rest, pick the most interesting: a player would get it within seconds of watching and want '
-    'a go, and it plays unlike the usual game of its kind because of something particular to its subject.'
+    'a go, its kind of play suits its subject, and it plays unlike the usual game of its kind because of '
+    'something particular to its subject.'
 )
 
 

@@ -64,7 +64,7 @@ def main():
         print('\nRecent briefs')
         for ts, data in starts:
             d = json.loads(data)
-            print(f'  {when(ts)}  {d["genre"]} · {d["style"]}')
+            print(f'  {when(ts)}  {" · ".join(v for v in (d.get("genre"), d.get("style")) if v)}')
 
     visitor_actions = [r for r in rows if r[1] not in ('idea', 'image', 'round_done')][-a.events:]
     if visitor_actions:

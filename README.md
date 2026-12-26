@@ -7,10 +7,10 @@ agent** via a ready-to-paste prompt + public CloudFront image URL — with **no 
 
 ## What It Does
 
-1. **Brief & Founding Round**: Pick a genre and visual style. Six slots each get a different subject (a
-   creature, place, machine, craft or phenomenon) from a pool of 4,700 Wikipedia articles, chosen far apart
-   and nudged toward the genre. The subject is inspiration, not a brief: a game may borrow how it moves,
-   works or looks without simulating it.
+1. **Founding Round**: Pick a visual style (or leave it on *Surprise me*); there is no genre to pick. Six
+   slots each get a different subject (a creature, place, machine, craft or phenomenon) from a pool of
+   4,700 Wikipedia articles, chosen far apart, and the subject suggests the kind of play. The subject is
+   inspiration, not a brief: a game may borrow how it moves, works or looks without simulating it.
 2. **Brainstorm, pick, write up**: Each slot brainstorms ten one-line ideas (mostly a familiar kind of play,
    plus a smaller fresh part from the subject, kept simple), `judge.py` picks the most interesting one that
    is not a copy of a famous game, a toy or too complex, and the winner is written up as the card.
@@ -68,8 +68,7 @@ immutable Cache-Control; the page and the agent hand-off load it straight from C
 `subjects/data/pool/` (gitignored: `subjects.jsonl`, `vectors.npy`, `neighbors.npy`) is built offline from
 the NeuML `txtai-wikipedia` dataset (articles above the 97th percentile of popularity, with e5-base vectors)
 by the pipeline in `subjects/` — see the docstring of `subjects/build_pool.py`; the LLM sorting runs on a
-bigger machine — and copied to the box. `server.py` loads it at startup, with `intfloat/e5-base` (via
-transformers) to nudge start points toward the genre. To drop a subject for good, add its title to
+bigger machine — and copied to the box. `server.py` loads it at startup. To drop a subject for good, add its title to
 `subjects/excluded.txt` and rebuild the pool.
 
 ### Other Run Modes
@@ -102,7 +101,7 @@ server.py              http.server app: sessions, rounds, S3/CloudFront or local
 s3_assets.py           S3 image uploader (boto3 with automatic aws-cli fallback) -> CloudFront HTTPS URLs
 ideas.py               founding and mutation rounds: brainstorm ten, pick, write up
 judge.py               picker: chooses the most interesting of the brainstormed ideas
-subjects.py            Wikipedia subject pool: genre-nudged start points and walks to related subjects
+subjects.py            Wikipedia subject pool: far-apart start points and walks to related subjects
 subjects/              offline pipeline that builds the subject pool
 legacy/                retired Steam-grounded generator (not used by server.py)
 bench/compare_ideas.py runs sample rounds (optionally against the legacy generator) for comparison

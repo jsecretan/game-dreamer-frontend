@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import random
 from pathlib import Path
 import requests
 import sqlite3
@@ -62,6 +63,11 @@ BLENDER_DEMO = ('- 3D assets: where appropriate, make the models in Blender (scr
                 'If you cannot run Blender, build the models from three.js primitives instead.')
 
 
+# Picked at random when the player leaves the style on "Surprise me" (Text/ASCII is opt-in only).
+SURPRISE_STYLES = ['2D pixel art', '2D flat/vector', 'Side-scroller', 'Top-down', '3D low-poly', '3D first-person', 'Voxel']
+SURPRISE = 'surprise me'
+
+
 def is_3d(style):
     return '3d' in (style or '').lower()
 
@@ -86,8 +92,8 @@ def build_agent_prompt(card, genre, style, public_image_url=None, target='demo')
         art_lines.append('- Match the mood, color palette, and visual style of that key art in your procedural art/UI (it is a mood & style reference, not a literal UI mockup).')
     art_block = ('\nVisual & Art Reference:\n' + '\n'.join(art_lines) + '\n') if art_lines else ''
     insp = card.get('inspiration') or {}
-    subject_block = (f'\nSubject: {insp["subject"]} ({insp["subject_url"]}). Draw details from how the real thing '
-                     'works and looks.\n') if insp.get('subject') and insp.get('subject_url') else ''
+    subject_block = (f'\nInspired by: {insp["subject"]} ({insp["subject_url"]}). Borrow details from the real thing '
+                     'where they help the game.\n') if insp.get('subject') and insp.get('subject_url') else ''
 
     if target == 'agent':
         scope_block = (
@@ -111,7 +117,7 @@ def build_agent_prompt(card, genre, style, public_image_url=None, target='demo')
     return (
         f'Build a playable browser game based on this concept:\n\n'
         f'Title: {title}\n'
-        f'Genre: {genre}\n'
+        + (f'Genre: {genre}\n' if genre else '') +
         f'Visual Style: {style}\n'
         + (f'Plays like: {card["plays_like"]}\n' if card.get('plays_like') else '') +
         f'Pitch: {pitch}\n'
@@ -200,16 +206,20 @@ class App:
 
     # ---- sessions / rounds ----
 
-    def create_session(self, genre, style, meta=None):
-        genre, style = (genre or '').strip(), (style or '').strip()
-        if not 1 <= len(genre) <= 60 or not 1 <= len(style) <= 60:
-            raise ValueError('Pick a genre and a style (1-60 characters each).')
+    def create_session(self, style, meta=None):
+        """No genre (the subject suggests the kind of play); `genre` stays '' so older sessions still read."""
+        style = (style or '').strip()
+        if not style or style.lower() == SURPRISE:
+            style = random.choice(SURPRISE_STYLES)
+        if len(style) > 60:
+            raise ValueError('Keep the style under 60 characters.')
+        genre = ''
         s = dict(id=uid(), genre=genre, style=style, status='working', error=None,
                  progress='Dreaming up six concepts…', round_number=0,
                  cards=[new_card(i) for i in range(6)], parent=None, archive=[], selection_history=[],
                  created_at=time.time(), round_started_at=time.time())
         self.save_session(s)
-        self.tracker.log('session_start', s['id'], meta, genre=genre, style=style)
+        self.tracker.log('session_start', s['id'], meta, style=style)
         self.round_worker.submit(self._run_founding_round, s['id'])
         return s
 
@@ -266,12 +276,12 @@ class App:
         try:
             with self.lock:
                 s = self.get_session(sid)
-                genre, style, archive, history = s['genre'], s['style'], s['archive'], s['selection_history']
+                style, archive, history = s['style'], s['archive'], s['selection_history']
 
             def on_ready(slot, idea, err):
                 self._card_ready(sid, slot, idea, err, source='seed')
 
-            ideas.founding_round(genre, style, archive, history, on_ready)
+            ideas.founding_round(style, archive, history, on_ready)
             self._finish_round(sid)
         except Exception as exc:
             traceback.print_exc()
@@ -281,12 +291,12 @@ class App:
         try:
             with self.lock:
                 s = self.get_session(sid)
-                genre, style, archive, history = s['genre'], s['style'], s['archive'], s['selection_history']
+                style, archive, history = s['style'], s['archive'], s['selection_history']
 
             def on_ready(slot, idea, err):
                 self._card_ready(sid, slot, idea, err, source='mutation')
 
-            ideas.mutation_round(genre, style, parent, archive, history, on_ready)
+            ideas.mutation_round(style, parent, archive, history, on_ready)
             self._finish_round(sid)
         except Exception as exc:
             traceback.print_exc()
@@ -496,7 +506,7 @@ def handler(app):
                 if not isinstance(body, dict):
                     raise ValueError('Expected a JSON object.')
                 if self.path == '/api/session':
-                    result = app.public_session(app.create_session(body.get('genre'), body.get('style'), self.meta()), base_url=base_url)
+                    result = app.public_session(app.create_session(body.get('style'), self.meta()), base_url=base_url)
                 elif self.path == '/api/reroll':
                     result = app.public_session(app.reroll(body['session_id'], self.meta()), base_url=base_url)
                 elif self.path == '/api/mutate':

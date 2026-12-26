@@ -1,10 +1,9 @@
 const $ = id => document.getElementById(id);
 const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-const GENRES = ['Action', 'Platformer', 'Puzzle', 'Shooter', 'RPG', 'Strategy', 'Horror', 'Racing', 'Simulation', 'Roguelike'];
-const STYLES = ['2D pixel art', '2D flat/vector', 'Side-scroller', 'Top-down', '3D low-poly', '3D first-person', 'Voxel', 'Text/ASCII'];
+const STYLES = ['Surprise me', '2D pixel art', '2D flat/vector', 'Side-scroller', 'Top-down', '3D low-poly', '3D first-person', 'Voxel', 'Text/ASCII'];
 
-let session = null, sessionTimer = null, picked = {genre: null, style: null};
+let session = null, sessionTimer = null, picked = {style: 'Surprise me'};
 let activeExportSlot = null, activeExportTarget = 'demo';
 
 async function api(path, body) {
@@ -49,7 +48,7 @@ function resolvePublicImageUrl(card) {
   return null;
 }
 
-function composePrompt(card, genre, style, publicImageUrl, target) {
+function composePrompt(card, genre, style, publicImageUrl, target) {  // genre: '' for sessions since genres were dropped
   const title = card.title || 'Untitled Game';
   const pitch = card.pitch || '';
   const moment = card.moment || '';
@@ -68,7 +67,7 @@ function composePrompt(card, genre, style, publicImageUrl, target) {
   const artBlock = artLines.length ? `\nVisual & Art Reference:\n${artLines.join('\n')}\n` : '';
   const insp = card.inspiration || {};
   const subjectBlock = insp.subject && insp.subject_url
-    ? `\nSubject: ${insp.subject} (${insp.subject_url}). Draw details from how the real thing works and looks.\n` : '';
+    ? `\nInspired by: ${insp.subject} (${insp.subject_url}). Borrow details from the real thing where they help the game.\n` : '';
 
   const scopeBlock = target === 'agent'
     ? [
@@ -95,7 +94,7 @@ function composePrompt(card, genre, style, publicImageUrl, target) {
     'Build a playable browser game based on this concept:',
     '',
     `Title: ${title}`,
-    `Genre: ${genre}`,
+    ...(genre ? [`Genre: ${genre}`] : []),
     `Visual Style: ${style}`,
     ...(card.plays_like ? [`Plays like: ${card.plays_like}`] : []),
     `Pitch: ${pitch}`,
@@ -140,16 +139,15 @@ function pillGroup(container, options, otherInput, key) {
 }
 
 function initSetup() {
-  pillGroup($('genre-pills'), GENRES, $('genre-other'), 'genre');
-  $('genre-other').oninput = () => { picked.genre = $('genre-other').value.trim() || null; };
   pillGroup($('style-pills'), STYLES, $('style-other'), 'style');
+  $('style-pills').querySelector('.pill').classList.add('selected');  // "Surprise me" by default
   $('style-other').oninput = () => { picked.style = $('style-other').value.trim() || null; };
   $('start').onsubmit = async (e) => {
     e.preventDefault();
     error(null);
-    if (!picked.genre || !picked.style) return error('Pick (or type) both a genre and a style.');
+    if (!picked.style) return error('Pick (or type) a style, or choose Surprise me.');
     try {
-      showSession(await api('/api/session', {genre: picked.genre, style: picked.style}));
+      showSession(await api('/api/session', {style: picked.style}));
     } catch (err) { error(err.message); }
   };
 }
@@ -244,7 +242,7 @@ function renderCards() {
 
 function renderSession() {
   $('setup').hidden = true; $('garden').hidden = false;
-  $('round-label').textContent = `${esc(session.genre).toUpperCase()} · ${esc(session.style).toUpperCase()} · ROUND ${session.round_number + 1}`;
+  $('round-label').textContent = [session.genre, session.style, `Round ${session.round_number + 1}`].filter(Boolean).join(' · ').toUpperCase();
   $('round-title').textContent = session.parent ? `${session.branched_from && session.round_number === 0 ? 'Branched from' : 'Variations on'} "${session.parent.title}"` : 'Six possibilities.';
   $('brief').textContent = session.progress || '';
   error(session.status === 'error' ? session.error : null);
@@ -396,7 +394,7 @@ async function loadShowcase() {
     $('showcase-cards').innerHTML = ideas.map(idea => `<article class="mini-card">
       <img src="${esc(idea.image_url)}" alt="${esc(idea.title)}" loading="lazy">
       <div class="mini-body">
-        <div class="eyebrow">${esc(idea.genre).toUpperCase()} · ${esc(idea.style).toUpperCase()}</div>
+        <div class="eyebrow">${esc([idea.genre || idea.plays_like, idea.style].filter(Boolean).join(' · ')).toUpperCase()}</div>
         <h3>${esc(idea.title)}</h3>
         <p>${esc(idea.pitch || '')}</p>
         <button class="quiet branch-btn" data-id="${esc(idea.id)}">Branch this ↻</button>

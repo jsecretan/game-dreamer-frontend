@@ -23,6 +23,7 @@ llm.environment()
 import ideas  # noqa: E402
 ideas.KEEP_CANDIDATES = True
 
+# (genre, style): the genre is only used by the legacy generator; the current one takes just the style
 BRIEFS = [('Puzzle', '2D pixel art'), ('Horror', '3D first-person'), ('Racing', '3D low-poly'),
           ('Strategy', 'Top-down'), ('Platformer', 'Side-scroller'), ('Simulation', '2D flat/vector')]
 
@@ -72,7 +73,7 @@ def main():
         if not a.skip_old:
             entry['old'], entry['old_seconds'] = run_round(ideas_steam.founding_round, genre, style, steam_pool, [], [])
             print(f'{genre}/{style}: old {entry["old_seconds"]} s', flush=True)
-        entry['new'], entry['new_seconds'] = run_round(ideas.founding_round, genre, style, [], [])
+        entry['new'], entry['new_seconds'] = run_round(ideas.founding_round, style, [], [])
         print(f'{genre}/{style}: new {entry["new_seconds"]} s', flush=True)
         good = [i for i in entry['new'] if i.get('title')]
         if good:
@@ -81,7 +82,7 @@ def main():
                          trail=parent['inspiration']['trail'])
             archive = [dict(title=i['title'], pitch=i['pitch'], subject=i['inspiration']['subject']) for i in good]
             entry['mutation_parent'] = parent['title']
-            entry['mutation'], entry['mutation_seconds'] = run_round(ideas.mutation_round, genre, style, pdict, archive,
+            entry['mutation'], entry['mutation_seconds'] = run_round(ideas.mutation_round, style, pdict, archive,
                                                                      [dict(title=parent['title'], pitch=parent['pitch'])])
             print(f'{genre}/{style}: mutation {entry["mutation_seconds"]} s', flush=True)
         results['briefs'].append(entry)
